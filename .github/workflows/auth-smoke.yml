@@ -1,0 +1,113 @@
+name: Sci-Net authentication smoke test
+on:
+  push:
+    paths:
+      - '.github/workflows/auth-smoke.yml'
+  workflow_dispatch:
+permissions: {}
+jobs:
+  auth:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Verify login without logging credentials or private content
+        env:
+          SCINET_USERNAME: ${{ secrets.SCINET_USERNAME }}
+          SCINET_PASSWORD: ${{ secrets.SCINET_PASSWORD }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import sys
+          from html.parser import HTMLParser
+          from urllib.parse import urljoin, urlsplit, urlencode
+          from urllib.request import Request, build_opener, HTTPCookieProcessor, HTTPRedirectHandler
+          from http.cookiejar import CookieJar
+          BASE = "https://sci-net.xyz/"
+          def same_origin(url):
+              u = urlsplit(url)
+              return u.scheme == "https" and u.netloc == "sci-net.xyz"
+          class SafeRedirect(HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  if not same_origin(newurl):
+                      raise ValueError("Cross-origin redirect blocked")
+                  return super().redirect_request(req, fp, code, msg, headers, newurl)
+          class Page(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.forms = []
+                  self.current = None
+                  self.logout = False
+                  self.challenge = False
+              def handle_starttag(self, tag, attrs):
+                  a = dict(attrs)
+                  if any(x in str(a.get("class","")).lower() + " " + str(a.get("src","")).lower() for x in ("captcha","turnstile")):
+                      self.challenge = True
+                  if tag == "form":
+                      self.current = (a, [])
+                      self.forms.append(self.current)
+                  if tag == "input" and self.current is not None:
+                      self.current[1].append(a)
+                  if tag == "a" and str(a.get("href","")).split("?")[0].rstrip("/").endswith(("/logout","/signout")):
+                      self.logout = True
+              def handle_endtag(self, tag):
+                  if tag == "form":
+                      self.current = None
+          def read_page(opener, url, data=None):
+              if not same_origin(url):
+                  raise ValueError("Cross-origin request blocked")
+              headers = {"User-Agent":"SciNet-OpenAccess-Bot/0.1"}
+              if data is not None:
+                  headers.update({"Origin":BASE.rstrip("/"),"Referer":BASE})
+              with opener.open(Request(url,data=data,headers=headers),timeout=20) as resp:
+                  p = Page()
+                  p.feed(resp.read(1000000).decode("utf-8",errors="replace"))
+                  return resp.status, resp.url, p
+          def login_forms(p):
+              return [(a, inputs) for a, inputs in p.forms if any(i.get("type","").lower()=="password" for i in inputs)]
+          def main():
+              user = os.environ.get("SCINET_USERNAME","")
+              password = os.environ.get("SCINET_PASSWORD","")
+              print("Username configured:", bool(user))
+              print("Password configured:", bool(password))
+              if not user or not password:
+                  return 1
+              opener = build_opener(SafeRedirect(), HTTPCookieProcessor(CookieJar()))
+              status, url, page = read_page(opener, BASE)
+              print("Public page HTTP:", status)
+              forms = login_forms(page)
+              print("Password forms:",len(forms))
+              if page.challenge or len(forms)!=1:
+                  print("STOP: challenge or ambiguous login form; no credentials submitted")
+                  return 2
+              attrs, inputs = forms[0]
+              target = urljoin(url, attrs.get("action") or url)
+              if attrs.get("method","get").lower()!="post" or not same_origin(target):
+                  print("STOP: unsupported login form")
+                  return 2
+              users = [i for i in inputs if i.get("name") and i.get("type","text").lower() in ("text","email") and not i.get("disabled") and "disabled" not in i]
+              passwords = [i for i in inputs if i.get("name") and i.get("type","").lower()=="password"]
+              if len(users)!=1 or len(passwords)!=1:
+                  print("STOP: ambiguous login fields")
+                  return 2
+              data = {i["name"]:i.get("value","") for i in inputs if i.get("name") and i.get("type","").lower()=="hidden" and "disabled" not in i}
+              data[users[0]["name"]] = user
+              data[passwords[0]["name"]] = password
+              print("Submitting one same-origin login attempt")
+              status, final_url, page = read_page(opener,target,urlencode(data).encode())
+              print("Login response HTTP:",status)
+              print("Password form remains:",bool(login_forms(page)))
+              print("Logout link detected:",page.logout)
+              if page.challenge:
+                  print("AUTH: challenge detected; stopped")
+                  return 3
+              if page.logout and not login_forms(page):
+                  print("AUTH: confirmed by logout link")
+                  return 0
+              print("AUTH: not confirmed; no further attempts")
+              return 3
+          try:
+              sys.exit(main())
+          except Exception as exc:
+              print("AUTH: stopped due to",type(exc).__name__)
+              sys.exit(4)
+          PY
