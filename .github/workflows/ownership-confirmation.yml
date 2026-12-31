@@ -1,0 +1,205 @@
+name: Sci-Net account ownership confirmation
+on:
+  push:
+    paths:
+      - '.github/workflows/ownership-confirmation.yml'
+  workflow_dispatch:
+permissions: {}
+jobs:
+  auth:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Read account and detail reservation state without mutations
+        env:
+          SCINET_USERNAME: ${{ secrets.SCINET_USERNAME }}
+          SCINET_PASSWORD: ${{ secrets.SCINET_PASSWORD }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import sys
+          import re
+          from collections import Counter
+          from html.parser import HTMLParser
+          from urllib.parse import urljoin, urlsplit, urlencode
+          from urllib.request import Request, build_opener, HTTPCookieProcessor, HTTPRedirectHandler
+          from http.cookiejar import CookieJar
+          BASE = "https://sci-net.xyz/"
+          def same_origin(url):
+              u = urlsplit(url)
+              return u.scheme == "https" and u.netloc == "sci-net.xyz"
+          class SafeRedirect(HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  if not same_origin(newurl):
+                      raise ValueError("Cross-origin redirect blocked")
+                  return super().redirect_request(req, fp, code, msg, headers, newurl)
+          class Page(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.forms = []
+                  self.current = None
+                  self.logout = False
+                  self.challenge = False
+                  self.links = []
+                  self.anchor = None
+                  self.control_count = 0
+                  self.take_marker = False
+                  self.svg_count = 0
+                  self.text_parts = []
+                  self.ui = []
+                  self.in_script = False
+              def handle_starttag(self, tag, attrs):
+                  a = dict(attrs)
+                  if tag in ("script","style"):
+                      self.in_script = True
+                  if tag in ("a","img","button","input","form"):
+                      self.ui.append((tag,a))
+                  if tag == "a" and a.get("href"):
+                      self.anchor = [a["href"], []]
+                      self.links.append(self.anchor)
+                  if tag in ("button","a","input") or a.get("role") == "button":
+                      self.control_count += 1
+                  if tag == "svg":
+                      self.svg_count += 1
+                  if any("take request for solving" in str(v).lower() for v in a.values()):
+                      self.take_marker = True
+                  if any(x in str(a.get("class","")).lower() + " " + str(a.get("src","")).lower() for x in ("captcha","turnstile")):
+                      self.challenge = True
+                  if tag == "form":
+                      self.current = (a, [])
+                      self.forms.append(self.current)
+                  if tag == "input" and self.current is not None:
+                      self.current[1].append(a)
+                  if tag == "a" and str(a.get("href","")).split("?")[0].rstrip("/").endswith(("/logout","/signout")):
+                      self.logout = True
+              def handle_data(self, data):
+                  if not self.in_script:
+                      self.text_parts.append(data)
+                  if self.anchor is not None:
+                      self.anchor[1].append(data)
+              def handle_endtag(self, tag):
+                  if tag in ("script","style"):
+                      self.in_script = False
+                  if tag == "a":
+                      self.anchor = None
+                  if tag == "form":
+                      self.current = None
+          def read_page(opener, url, data=None):
+              if not same_origin(url):
+                  raise ValueError("Cross-origin request blocked")
+              headers = {"User-Agent":"SciNet-OpenAccess-Bot/0.1"}
+              if data is not None:
+                  headers.update({"Origin":BASE.rstrip("/"),"Referer":BASE})
+              with opener.open(Request(url,data=data,headers=headers),timeout=20) as resp:
+                  p = Page()
+                  p.feed(resp.read(1000000).decode("utf-8",errors="replace"))
+                  return resp.status, resp.url, p
+          def login_forms(p):
+              return [(a, inputs) for a, inputs in p.forms if any(i.get("type","").lower()=="password" for i in inputs)]
+          def describe(label,page):
+              text=" ".join(" ".join(page.text_parts).lower().split())
+              phrases=("take request for solving","you have taken","you took","taken by you","reserved by you","your reservation","your request","you are solving","you are currently solving","you have a request","you have an active","you already have","you already took","taken by another","taken by someone","reserved by another","reserved by someone","request is taken","request has been taken","request taken","request is reserved","request has been reserved","request reserved","time left","time remaining","minutes left","minutes remaining","return request","release request","cancel reservation","give up","stop solving","not available","already taken","already reserved","taken for solving","solving this request")
+              print("STATE",label,"phrase matches:",[x for x in phrases if x in text])
+              for prefix in ("you already have","you are","you will","you have","you must","solving this request until"):
+                  pattern=r"\b"+re.escape(prefix)+r"\b"
+                  for match in list(re.finditer(pattern,text))[:5]:
+                      snippet=text[max(0,match.start()-30):min(len(text),match.end()+80)]
+                      allowed=set("you your already have has had a an the one only request requests for solving solve solved are now currently responsible assigned to can cannot must need will until if want do not have taken take took reserved reserve reservation return release cancel active another this it time minutes remaining left expired expires of available by is in and or no with be able from someone other user users button click page".split())
+                      tokens=re.findall(r"[a-z]+|\d+",snippet)
+                      sanitized=" ".join(w if w in allowed or w=="30" else "…" for w in tokens)
+                      print("OWNERSHIP context",label,prefix,":",sanitized)
+              words=set("you your yours i we me my have has had already currently active taken take took reserved reserve reservation request requests solving solve solved by another someone user users other this the a an is are was were can cannot not only one for to in of it now time left remaining minute minutes second seconds return release cancel give up stop available unavailable until before after must please click hand button successfully expired expire expires assigned owner own cannot blocked be during if then".split())
+              tokens=re.findall(r"[a-z]+|[0-9]+",text)
+              windows=[]
+              for i,t in enumerate(tokens):
+                  if t not in ("taken","reserved","reservation","solving","remaining","release","return"):
+                      continue
+                  part=tokens[max(0,i-5):i+7]
+                  safe=" ".join(w if w in words or w in ("30","0","1") else "…" for w in part)
+                  if safe not in windows:
+                      windows.append(safe)
+              print("STATE",label,"redacted UI phrases:",windows[:12])
+              markers=Counter()
+              for tag,attrs in page.ui:
+                  for field in ("href","src","title","aria-label","alt","class","id","action","name"):
+                      val=attrs.get(field) or ""
+                      for marker in ("untake","take","hand","reserve","reserved","release","cancel","return","claim","solve","solving","timer","countdown","lock"):
+                          if re.search(r"(?<![a-z])"+marker+r"(?![a-z])",val,re.I):
+                              markers[tag+"."+field+":"+marker]+=1
+              print("STATE",label,"control markers:",dict(markers))
+          def inspect_details(opener,url,page):
+              from urllib.parse import unquote
+              describe("landing",page)
+              doi=re.compile(r"10\.\d{4,9}/[^\s\"<>]+",re.I)
+              candidates=[]
+              for href,parts in page.links:
+                  target=urljoin(url,href)
+                  u=urlsplit(target)
+                  path=unquote(u.path)
+                  if not same_origin(target) or u.fragment or u.query or target==url:
+                      continue
+                  if re.search(r"(?:^|/)(?:logout|reserve|take|claim|upload|delete|release|solve|unreserve|untake|cancel|return)(?:/|$)",path,re.I):
+                      continue
+                  if doi.search(path) or (doi.search(" ".join(parts)) and re.search(r"/(?:paper|article|request|doi)(?:/|$)",path,re.I)):
+                      if target not in candidates:
+                          candidates.append(target)
+              print("STATE detail candidates:",len(candidates))
+              for i,target in enumerate(candidates[:3],1):
+                  try:
+                      status,final,detail=read_page(opener,target)
+                      if status!=200 or login_forms(detail) or detail.challenge:
+                          print("STATE detail unavailable",i)
+                          continue
+                      print("STATE detail HTTP",i,status)
+                      describe("detail"+str(i),detail)
+                  except Exception as exc:
+                      print("STATE detail error",i,type(exc).__name__)
+              print("STATE verification only; no reserve or release action invoked.")
+          def main():
+              user = os.environ.get("SCINET_USERNAME","")
+              password = os.environ.get("SCINET_PASSWORD","")
+              print("Username configured:", bool(user))
+              print("Password configured:", bool(password))
+              if not user or not password:
+                  return 1
+              opener = build_opener(SafeRedirect(), HTTPCookieProcessor(CookieJar()))
+              status, url, page = read_page(opener, BASE)
+              print("Public page HTTP:", status)
+              forms = login_forms(page)
+              print("Password forms:",len(forms))
+              if page.challenge or len(forms)!=1:
+                  print("STOP: challenge or ambiguous login form; no credentials submitted")
+                  return 2
+              attrs, inputs = forms[0]
+              target = urljoin(url, attrs.get("action") or url)
+              if attrs.get("method","get").lower()!="post" or not same_origin(target):
+                  print("STOP: unsupported login form")
+                  return 2
+              users = [i for i in inputs if i.get("name") and i.get("type","text").lower() in ("text","email") and not i.get("disabled") and "disabled" not in i]
+              passwords = [i for i in inputs if i.get("name") and i.get("type","").lower()=="password"]
+              if len(users)!=1 or len(passwords)!=1:
+                  print("STOP: ambiguous login fields")
+                  return 2
+              data = {i["name"]:i.get("value","") for i in inputs if i.get("name") and i.get("type","").lower()=="hidden" and "disabled" not in i}
+              data[users[0]["name"]] = user
+              data[passwords[0]["name"]] = password
+              print("Submitting one same-origin login attempt")
+              status, final_url, page = read_page(opener,target,urlencode(data).encode())
+              print("Login response HTTP:",status)
+              print("Password form remains:",bool(login_forms(page)))
+              print("Logout link detected:",page.logout)
+              if page.challenge:
+                  print("AUTH: challenge detected; stopped")
+                  return 3
+              if page.logout and not login_forms(page):
+                  print("AUTH: confirmed by logout link")
+                  inspect_details(opener,final_url,page)
+                  return 0
+              print("AUTH: not confirmed; no further attempts")
+              return 3
+          try:
+              sys.exit(main())
+          except Exception as exc:
+              print("AUTH: stopped due to",type(exc).__name__)
+              sys.exit(4)
+          PY
