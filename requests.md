@@ -45,3 +45,4 @@ Persistent DOI history. Existing = initial list; New = explicit event marker (pr
 | 2026-12-31T20:13:08.610+00:00 | 10.1119/5.0245272 | Unverified first seen |
 | 2026-12-31T20:38:22.598+00:00 | 10.1148/radiol.211545 | Unverified first seen |
 | 2026-12-31T20:40:53.952+00:00 | 10.1200/jco.21.01963 | Unverified first seen |
+| 2026-12-31T20:43:17.383+00:00 | 10.17816/psaic2041 | Unverified first seen |
