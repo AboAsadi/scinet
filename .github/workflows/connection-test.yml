@@ -1,0 +1,41 @@
+name: Sci-Net connection test
+
+on:
+  push:
+    paths:
+      - '.github/workflows/connection-test.yml'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  connection:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Test Python and public HTTPS connectivity
+        shell: bash
+        run: |
+          python3 --version
+          python3 - <<'PY'
+          import urllib.request
+          import urllib.error
+          import sys
+
+          url = "https://sci-net.xyz/"
+          request = urllib.request.Request(url, headers={"User-Agent": "SciNet-OpenAccess-Bot/0.1"})
+          try:
+              with urllib.request.urlopen(request, timeout=20) as response:
+                  print("HTTP Status:", response.status)
+                  print("Final URL:", response.url)
+                  print("Content Type:", response.headers.get("content-type"))
+                  print("Response Size:", len(response.read()), "bytes")
+          except urllib.error.HTTPError as exc:
+              print("HTTP Status:", exc.code)
+              print("Final URL:", exc.url)
+              print("Content Type:", exc.headers.get("content-type"))
+              sys.exit(1)
+          except (urllib.error.URLError, TimeoutError) as exc:
+              print("Connection failed:", exc)
+              sys.exit(1)
+          PY
