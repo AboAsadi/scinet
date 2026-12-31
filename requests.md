@@ -5,3 +5,4 @@ First observed inbound request-shaped events; not verified new requests. UTC tim
 | First seen UTC | DOI | Event classification |
 |---|---|---|
 | 2026-12-31T19:38:07.825+00:00 | 10.11139/cj.28.2.392-419 | unknown |
+| 2026-12-31T19:39:04.061+00:00 | 10.23668/psycharchives.22903 | unknown |
