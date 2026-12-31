@@ -1,0 +1,323 @@
+name: Sci-Net one-time reservation verification
+on:
+  push:
+    paths:
+      - '.github/workflows/one-time-reservation.yml'
+permissions: {}
+jobs:
+  auth:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    if: github.run_number == 1 && github.run_attempt == 1
+    steps:
+      - name: Install browser tooling
+        run: |
+          python3 -m venv "$RUNNER_TEMP/scinet-one-test"
+          "$RUNNER_TEMP/scinet-one-test/bin/pip" install --disable-pip-version-check playwright==1.51.0
+          "$RUNNER_TEMP/scinet-one-test/bin/python" -m playwright install chromium
+      - name: Attempt at most one existing request, then verify state
+        env:
+          SCINET_USERNAME: ${{ secrets.SCINET_USERNAME }}
+          SCINET_PASSWORD: ${{ secrets.SCINET_PASSWORD }}
+        run: |
+          "$RUNNER_TEMP/scinet-one-test/bin/python" - <<'PY'
+          import os
+          import sys
+          import time
+          from playwright.sync_api import sync_playwright
+          import re
+          from collections import Counter
+          from html.parser import HTMLParser
+          from urllib.parse import urljoin, urlsplit, urlencode
+          from urllib.request import Request, build_opener, HTTPCookieProcessor, HTTPRedirectHandler
+          from http.cookiejar import CookieJar
+          BASE = "https://sci-net.xyz/"
+          def same_origin(url):
+              u = urlsplit(url)
+              return u.scheme == "https" and u.netloc == "sci-net.xyz"
+          class SafeRedirect(HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  if not same_origin(newurl):
+                      raise ValueError("Cross-origin redirect blocked")
+                  return super().redirect_request(req, fp, code, msg, headers, newurl)
+          class Page(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.forms = []
+                  self.current = None
+                  self.logout = False
+                  self.challenge = False
+                  self.links = []
+                  self.anchor = None
+                  self.control_count = 0
+                  self.take_marker = False
+                  self.svg_count = 0
+                  self.text_parts = []
+              def handle_starttag(self, tag, attrs):
+                  a = dict(attrs)
+                  if tag == "a" and a.get("href"):
+                      self.anchor = [a["href"], []]
+                      self.links.append(self.anchor)
+                  if tag in ("button","a","input") or a.get("role") == "button":
+                      self.control_count += 1
+                  if tag == "svg":
+                      self.svg_count += 1
+                  if any("take request for solving" in str(v).lower() for v in a.values()):
+                      self.take_marker = True
+                  if any(x in str(a.get("class","")).lower() + " " + str(a.get("src","")).lower() for x in ("captcha","turnstile")):
+                      self.challenge = True
+                  if tag == "form":
+                      self.current = (a, [])
+                      self.forms.append(self.current)
+                  if tag == "input" and self.current is not None:
+                      self.current[1].append(a)
+                  if tag == "a" and str(a.get("href","")).split("?")[0].rstrip("/").endswith(("/logout","/signout")):
+                      self.logout = True
+              def handle_data(self, data):
+                  self.text_parts.append(data)
+                  if self.anchor is not None:
+                      self.anchor[1].append(data)
+              def handle_endtag(self, tag):
+                  if tag == "a":
+                      self.anchor = None
+                  if tag == "form":
+                      self.current = None
+          def read_page(opener, url, data=None):
+              if not same_origin(url):
+                  raise ValueError("Cross-origin request blocked")
+              headers = {"User-Agent":"SciNet-OpenAccess-Bot/0.1"}
+              if data is not None:
+                  headers.update({"Origin":BASE.rstrip("/"),"Referer":BASE})
+              with opener.open(Request(url,data=data,headers=headers),timeout=20) as resp:
+                  p = Page()
+                  p.feed(resp.read(1000000).decode("utf-8",errors="replace"))
+                  return resp.status, resp.url, p
+          def login_forms(p):
+              return [(a, inputs) for a, inputs in p.forms if any(i.get("type","").lower()=="password" for i in inputs)]
+          def candidates(url,page):
+              from urllib.parse import unquote
+              doi = re.compile(r"10\.\d{4,9}/[^\s\"<>]+", re.I)
+              results = []
+              for href, parts in page.links:
+                  target = urljoin(url,href)
+                  u = urlsplit(target)
+                  path = unquote(u.path)
+                  if not same_origin(target) or u.query or u.fragment or target == url:
+                      continue
+                  if re.search(r"(?:^|/)(?:logout|reserve|take|claim|upload|delete|release|solve|unreserve)(?:/|$)",path,re.I):
+                      continue
+                  if doi.search(path) or (doi.search(" ".join(parts)) and re.search(r"/(?:paper|article|request|doi)(?:/|$)",path,re.I)):
+                      if target not in results:
+                          results.append(target)
+              return results
+
+          def controls(page):
+              return page.evaluate("""() => {
+                const text = x => (x||'').replace(/\\s+/g,' ').trim().toLowerCase();
+                const all = [...document.querySelectorAll('a,button,input[type=submit],input[type=button],[role=button]')];
+                const help = [...document.querySelectorAll('body *')].filter(e=>text(e.textContent).includes('take request for solving') && ![...e.children].some(c=>text(c.textContent).includes('take request for solving')));
+                return all.map((e,i)=>{
+                  const form=e.closest('form');
+                  const imgs=[...e.querySelectorAll('img')].map(x=>[x.getAttribute('src'),x.alt,x.title].join(' ')).join(' ');
+                  const label=[e.textContent,e.getAttribute('title'),e.getAttribute('aria-label'),e.getAttribute('name'),e.getAttribute('value'),e.getAttribute('id'),e.className,imgs].join(' ').toLowerCase();
+                  const action=e.getAttribute('href')||(form&&form.getAttribute('action'))||'';
+                  let near=false;
+                  for(const h of help) {
+                    let a=e;
+                    for(let d=0;d<3&&a;d++,a=a.parentElement) {
+                      if(a.contains(h) || (a.nextElementSibling && a.nextElementSibling.contains(h)) || (a.previousElementSibling && a.previousElementSibling.contains(h))) {near=true;break;}
+                    }
+                  }
+                  const release=/\\b(unreserve|release request|cancel reservation|give up|drop request|stop solving|untake)\\b/i.test(label+' '+action);
+                  const take=/\\b(take|reserve|claim|grab|hand|fist)\\b/i.test(label+' '+action)||/take[_-]?request|reserve[_-]?request|claim[_-]?request/i.test(label+' '+action);
+                  const exclude=/\\b(upload|logout|delete|download|search)\\b/i.test(action+' '+label);
+                  const visible=!!e.getClientRects().length&&!e.disabled&&e.getAttribute('aria-disabled')!=='true';
+                  return {i,tag:e.tagName.toLowerCase(),near,take,release,exclude,visible,image:!!imgs,form:!!form,method:form?(form.getAttribute('method')||'get').toUpperCase():'LINK',action};
+                });
+              }""")
+          def report(rows):
+              for r in rows:
+                  if r["near"] or r["take"] or r["release"]:
+                      print("UI candidate:",r["tag"],"near",r["near"],"image",r["image"],"take",r["take"],"release",r["release"],"excluded",r["exclude"],"visible",r["visible"],"method",r["method"])
+          def own_state(page):
+              text = " ".join(page.locator("body").inner_text(timeout=8000).lower().split())
+              phrases = ("you have taken this request","you took this request","you have reserved","reserved by you","you are solving","you are currently solving","you have this request","request is reserved by you","taken by you","you have 30 minutes","you have taken the request")
+              return any(x in text for x in phrases)
+          def release_controls(rows):
+              return [r for r in rows if r["release"] and r["visible"] and not r["exclude"]]
+          def choose(rows, url):
+              eligible=[]
+              for r in rows:
+                  if not r["visible"] or r["exclude"] or r["release"] or not r["near"]:
+                      continue
+                  dest=urljoin(url,r["action"])
+                  if r["action"] and not same_origin(dest):
+                      continue
+                  if r["take"] and (r["image"] or r["form"] or r["tag"]=="button"):
+                      eligible.append(r)
+              if len(eligible)==1:
+                  return eligible[0]
+              if eligible:
+                  return None
+              # Screenshot shows one image control beside the exact help text.
+              visual=[r for r in rows if r["near"] and r["visible"] and r["image"] and not r["exclude"] and not r["release"] and r["action"] and same_origin(urljoin(url,r["action"]))]
+              return visual[0] if len(visual)==1 else None
+          def test_one(jar,url,landing):
+              links=candidates(url,landing)
+              print("Existing detail links:",len(links),flush=True)
+              with sync_playwright() as p:
+                  browser=p.chromium.launch(headless=True)
+                  ctx=browser.new_context(service_workers="block")
+                  cookies=[]
+                  for c in jar:
+                      if c.domain.lstrip(".")!="sci-net.xyz":
+                          continue
+                      entry={"name":c.name,"value":c.value,"domain":c.domain,"path":c.path,"secure":c.secure}
+                      if c.expires is not None:
+                          entry["expires"]=c.expires
+                      cookies.append(entry)
+                  ctx.add_cookies(cookies)
+                  allow={"action":None,"used":False}
+                  def guard(route):
+                      req=route.request
+                      if not same_origin(req.url):
+                          route.abort()
+                      elif req.method in ("GET","HEAD"):
+                          route.continue_()
+                      elif allow["action"] and not allow["used"] and req.method=="POST" and req.url==allow["action"]:
+                          allow["used"]=True
+                          route.continue_()
+                      else:
+                          route.abort()
+                  ctx.route("**/*",guard)
+                  page=ctx.new_page()
+                  # No application messages are required to submit a standard form.
+                  page.route_web_socket("**/*",lambda ws:ws.close())
+                  responses=[]
+                  def on_response(r):
+                      if same_origin(r.url) and (r.request.is_navigation_request() or r.request.method!="GET"):
+                          responses.append((r.request.method,r.status))
+                  page.on("response",on_response)
+                  locator='a,button,input[type=submit],input[type=button],[role=button]'
+                  try:
+                      for target in links[:4]:
+                          response=page.goto(target,wait_until="domcontentloaded",timeout=18000)
+                          if not response or response.status!=200 or page.locator("input[type=password]").count():
+                              continue
+                          if "take request for solving" not in page.locator("body").inner_text().lower():
+                              continue
+                          rows=controls(page)
+                          report(rows)
+                          if own_state(page) or release_controls(rows):
+                              print("STOP: possible active reservation already present")
+                              return 3
+                          chosen=choose(rows,page.url)
+                          if not chosen:
+                              continue
+                          dest=urljoin(page.url,chosen["action"])
+                          if not chosen["action"] or not same_origin(dest):
+                              continue
+                          print("Selected one existing request; control:",chosen["tag"],"method:",chosen["method"],flush=True)
+                          if chosen["method"]=="POST":
+                              allow["action"]=dest
+                          before=len(responses)
+                          started=time.monotonic()
+                          try:
+                              page.locator(locator).nth(chosen["i"]).click(timeout=6000)
+                              page.wait_for_timeout(1200)
+                          except Exception as exc:
+                              print("CLICK result uncertain:",type(exc).__name__)
+                          finally:
+                              allow["action"]=None
+                          print("Attempted click once; elapsed ms:",round((time.monotonic()-started)*1000))
+                          print("Observed navigation/mutation responses:",responses[before:])
+                          print("POST permitted:",allow["used"])
+                          # Revisit original detail via normal GET to independently inspect server state.
+                          try:
+                              response=page.goto(target,wait_until="domcontentloaded",timeout=18000)
+                              print("Verification page HTTP:",response.status if response else "unknown")
+                              after=controls(page)
+                              own=own_state(page)
+                              release=release_controls(after)
+                              still=choose(after,page.url)
+                              print("Own reservation wording:",own)
+                              print("Release control count:",len(release))
+                              print("Original take control still available:",bool(still))
+                              if own or (len(release)==1 and not still):
+                                  print("RESERVATION: verified by account-specific state or new release control",flush=True)
+                                  if len(release)==1 and release[0]["action"]:
+                                      rel=release[0]
+                                      rel_target=urljoin(page.url,rel["action"])
+                                      if same_origin(rel_target):
+                                          allow["used"]=False
+                                          allow["action"]=rel_target if rel["method"]=="POST" else None
+                                          try:
+                                              page.locator(locator).nth(rel["i"]).click(timeout=6000)
+                                              page.wait_for_timeout(500)
+                                          except Exception as exc:
+                                              print("Cleanup click uncertain:",type(exc).__name__)
+                                          finally:
+                                              allow["action"]=None
+                                          page.goto(target,wait_until="domcontentloaded",timeout=18000)
+                                          print("CLEANUP take control restored:",bool(choose(controls(page),page.url)))
+                                          print("CLEANUP own reservation wording remains:",own_state(page))
+                                  else:
+                                      print("CLEANUP no unambiguous release control; reservation may remain for 30 minutes")
+                                  return 0
+                              print("RESERVATION: not independently confirmed; no second attempt")
+                              return 3
+                          except Exception as exc:
+                              print("RESERVATION verification unavailable:",type(exc).__name__)
+                              return 3
+                      print("STOP: no unambiguous take control found; no reservation attempted")
+                      return 2
+                  finally:
+                      browser.close()
+          def main():
+              user = os.environ.get("SCINET_USERNAME","")
+              password = os.environ.get("SCINET_PASSWORD","")
+              print("Username configured:", bool(user))
+              print("Password configured:", bool(password))
+              if not user or not password:
+                  return 1
+              jar = CookieJar()
+              opener = build_opener(SafeRedirect(), HTTPCookieProcessor(jar))
+              status, url, page = read_page(opener, BASE)
+              print("Public page HTTP:", status)
+              forms = login_forms(page)
+              print("Password forms:",len(forms))
+              if page.challenge or len(forms)!=1:
+                  print("STOP: challenge or ambiguous login form; no credentials submitted")
+                  return 2
+              attrs, inputs = forms[0]
+              target = urljoin(url, attrs.get("action") or url)
+              if attrs.get("method","get").lower()!="post" or not same_origin(target):
+                  print("STOP: unsupported login form")
+                  return 2
+              users = [i for i in inputs if i.get("name") and i.get("type","text").lower() in ("text","email") and not i.get("disabled") and "disabled" not in i]
+              passwords = [i for i in inputs if i.get("name") and i.get("type","").lower()=="password"]
+              if len(users)!=1 or len(passwords)!=1:
+                  print("STOP: ambiguous login fields")
+                  return 2
+              data = {i["name"]:i.get("value","") for i in inputs if i.get("name") and i.get("type","").lower()=="hidden" and "disabled" not in i}
+              data[users[0]["name"]] = user
+              data[passwords[0]["name"]] = password
+              print("Submitting one same-origin login attempt")
+              status, final_url, page = read_page(opener,target,urlencode(data).encode())
+              print("Login response HTTP:",status)
+              print("Password form remains:",bool(login_forms(page)))
+              print("Logout link detected:",page.logout)
+              if page.challenge:
+                  print("AUTH: challenge detected; stopped")
+                  return 3
+              if page.logout and not login_forms(page):
+                  print("AUTH: confirmed by logout link")
+                  return test_one(jar,final_url,page)
+              print("AUTH: not confirmed; no further attempts")
+              return 3
+          try:
+              sys.exit(main())
+          except Exception as exc:
+              print("AUTH: stopped due to",type(exc).__name__)
+              sys.exit(4)
+          PY
