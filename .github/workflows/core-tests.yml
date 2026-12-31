@@ -1,0 +1,80 @@
+name: Sci-Net core tests
+on:
+  push:
+    paths:
+      - 'scinet_core.py'
+      - '.github/workflows/core-tests.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test local reservation simulation
+        run: |
+          python3 - <<'PY'
+          import unittest
+          from scinet_core import Candidate, DryRunReservation, eligible
+
+          class CoreTests(unittest.TestCase):
+              def setUp(self):
+                  self.now = 0
+                  self.r = DryRunReservation(clock=lambda: self.now)
+                  self.a = Candidate("a", "10.1234/example-a", "cc-by-4.0", True)
+                  self.b = Candidate("b", "10.1234/example-b", "cc0-1.0", True)
+              def test_one_active(self):
+                  self.assertTrue(self.r.reserve(self.a))
+                  self.assertFalse(self.r.reserve(self.b))
+              def test_expiration(self):
+                  self.r.reserve(self.a)
+                  self.now = 1799
+                  self.assertFalse(self.r.reserve(self.b))
+                  self.now = 1800
+                  self.assertTrue(self.r.reserve(self.b))
+              def test_release(self):
+                  self.r.reserve(self.a)
+                  self.r.release()
+                  self.assertTrue(self.r.reserve(self.b))
+              def test_unknown_license(self):
+                  self.assertFalse(eligible(Candidate("a", self.a.doi, "unknown", True)))
+              def test_unverified_license(self):
+                  self.assertFalse(eligible(Candidate("a", self.a.doi, "cc-by-4.0", False)))
+              def test_bad_doi(self):
+                  self.assertFalse(eligible(Candidate("a", "not-a-doi", "cc-by-4.0", True)))
+          unittest.main(verbosity=2)
+          PY
+      - name: Inspect inline public script and form metadata
+        run: |
+          python3 - <<'PY'
+          from html.parser import HTMLParser
+          from urllib.request import Request, urlopen
+          class Page(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.inline = 0
+                  self.external = 0
+                  self.methods = []
+                  self.doc_links = 0
+              def handle_starttag(self, tag, attrs):
+                  a = dict(attrs)
+                  if tag == "script":
+                      if a.get("src"):
+                          self.external += 1
+                      else:
+                          self.inline += 1
+                  if tag == "form":
+                      self.methods.append(a.get("method", "get").upper())
+                  if tag == "a" and any(x in a.get("href", "").lower() for x in ("api", "docs", "swagger", "openapi")):
+                      self.doc_links += 1
+          with urlopen(Request("https://sci-net.xyz/", headers={"User-Agent":"SciNet-OpenAccess-Bot/0.1"}), timeout=20) as resp:
+              p = Page()
+              p.feed(resp.read(500000).decode("utf-8", errors="replace"))
+              print("HTTP:", resp.status)
+          print("Inline scripts:", p.inline)
+          print("External scripts:", p.external)
+          print("Form methods:", p.methods)
+          print("Possible documentation links:", p.doc_links)
+          PY
