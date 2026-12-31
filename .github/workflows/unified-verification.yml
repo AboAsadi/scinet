@@ -46,4 +46,5 @@ jobs:
         env:
           SCINET_USERNAME: ${{ secrets.SCINET_USERNAME }}
           SCINET_PASSWORD: ${{ secrets.SCINET_PASSWORD }}
-        run: "$RUNNER_TEMP/scinet/bin/python" scinet_live_monitor.py
+        run: |
+          "$RUNNER_TEMP/scinet/bin/python" scinet_live_monitor.py
