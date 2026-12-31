@@ -1,0 +1,199 @@
+name: Sci-Net deduplicated request monitor
+on:
+  push:
+    paths:
+      - '.github/workflows/deduplicated-monitor.yml'
+permissions:
+  contents: write
+concurrency:
+  group: scinet-six-hour-monitor
+  cancel-in-progress: false
+jobs:
+  monitor:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install browser
+        run: |
+          python3 -m venv "$RUNNER_TEMP/scinet"
+          "$RUNNER_TEMP/scinet/bin/pip" install --disable-pip-version-check playwright==1.51.0
+          "$RUNNER_TEMP/scinet/bin/python" -m playwright install chromium
+      - name: Monitor incoming DOI observations without reservations
+        env:
+          SCINET_USERNAME: ${{ secrets.SCINET_USERNAME }}
+          SCINET_PASSWORD: ${{ secrets.SCINET_PASSWORD }}
+        run: |
+          git config user.name "scinet-monitor[bot]"
+          git config user.email "scinet-monitor[bot]@users.noreply.github.com"
+          "$RUNNER_TEMP/scinet/bin/python" -u - <<'PY'
+          import json, re, time, subprocess, signal
+          from pathlib import Path
+          from datetime import datetime, timezone
+          from urllib.parse import urlsplit, unquote
+          from playwright.sync_api import sync_playwright
+          import scinet_live_monitor as live
+          from scinet_events import parse_event
+          from scinet_recovery import classify
+
+          path=Path("requests.md")
+          if not path.exists():
+              path.write_text("# Sci-Net DOI observations\n\nPersistent DOI history. Existing = initial list; New = explicit event marker; Unverified first seen = unknown event. UTC timestamps.\n\n| First seen UTC | DOI | Event classification |\n|---|---|---|\n")
+          old=path.read_text()
+          old=old.replace("First observed inbound request-shaped events; not verified new requests. UTC timestamps.","Persistent DOI history. Existing = initial list; New = explicit event marker (protocol not yet validated); Unverified first seen = unknown event. UTC timestamps.")
+          path.write_text(old)
+          seen=set()
+          for line in path.read_text().splitlines():
+              if line.startswith("| 20"):
+                  parts=line.split("|")
+                  if len(parts)>3:
+                      seen.add(parts[2].strip().casefold())
+          pending=[]
+          initialized=False
+          buffered=[]
+          stop=False
+          def terminate(*args):
+              global stop
+              stop=True
+          signal.signal(signal.SIGTERM,terminate)
+          signal.signal(signal.SIGINT,terminate)
+          def flush():
+              if pending:
+                  with path.open("a") as f:
+                      f.writelines(pending)
+                  pending.clear()
+              subprocess.run(["git","add","--","requests.md"],check=True,timeout=15)
+              if subprocess.run(["git","diff","--cached","--quiet"]).returncode==1:
+                  subprocess.run(["git","commit","-m","Record observed Sci-Net DOI events"],check=True,timeout=30)
+              result=subprocess.run(["git","push","origin","HEAD:main"],timeout=45)
+              if result.returncode:
+                  print("CHECKPOINT push failed; will retry",flush=True)
+              else:
+                  print("CHECKPOINT saved; unique DOI count:",len(seen),flush=True)
+          def receive(frame):
+              if not initialized:
+                  if len(buffered)<10000:
+                      buffered.append(frame)
+                  return
+              event=parse_event(frame)
+              if event is None:
+                  try:
+                      value=json.loads(frame)
+                      request=value.get("request") if isinstance(value,dict) else None
+                      if isinstance(request,dict) and isinstance(request.get("request"),dict):
+                          event=parse_event(json.dumps({"request":request["request"]}))
+                  except (ValueError,TypeError,RecursionError):
+                      return
+              if event is None or event.doi in seen:
+                  return
+              if not re.fullmatch(r"10\.\d{4,9}/[a-z0-9._;()/+:-]+",event.doi,re.I):
+                  return
+              label=classify(frame)
+              if label in ("reserved","released","updated","solved"):
+                  return
+              add(event.doi,"New" if label=="new" else "Unverified first seen")
+          def add(doi,label):
+              if doi in seen:
+                  return
+              seen.add(doi)
+              stamp=datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+              pending.append(f"| {stamp} | {doi} | {label} |\n")
+              print("OBSERVED DOI:",doi,label,flush=True)
+          def observe(jar,url):
+              global initialized
+              deadline=time.monotonic()+350*60
+              flush()
+              with sync_playwright() as p:
+                  browser=p.chromium.launch(headless=True)
+                  ctx=browser.new_context(service_workers="block",accept_downloads=False)
+                  ctx.add_cookies([{"name":c.name,"value":c.value,"domain":c.domain,"path":c.path,"secure":c.secure} for c in jar if c.domain.lstrip(".")=="sci-net.xyz"])
+                  def guard(route):
+                      req=route.request
+                      u=urlsplit(req.url)
+                      if not live.same_origin(req.url) or req.method not in ("GET","HEAD") or re.search(r"(?:^|/)(?:take|reserve|claim|release|solve|upload|delete|logout|cancel)(?:/|$)",u.path,re.I):
+                          route.abort()
+                      else:
+                          route.continue_()
+                  ctx.route("**/*",guard)
+                  def ws_guard(route):
+                      u=urlsplit(route.url)
+                      if u.scheme=="wss" and u.netloc=="sci-net.xyz":
+                          route.connect_to_server()
+                      else:
+                          route.close()
+                  ctx.route_web_socket("**/*",ws_guard)
+                  delay=2
+                  try:
+                      while not stop and time.monotonic()<deadline:
+                          page=ctx.new_page()
+                          active=set()
+                          def attach(ws):
+                              active.add(ws)
+                              ws.on("framereceived",receive)
+                              ws.on("close",lambda _:active.discard(ws))
+                              print("WS connected",flush=True)
+                          page.on("websocket",attach)
+                          try:
+                              resp=page.goto(url,wait_until="domcontentloaded",timeout=25000)
+                              if not resp or resp.status!=200 or page.locator("input[type=password]").count():
+                                  print("STOP: session unavailable",flush=True)
+                                  break
+                              if not initialized:
+                                  links=page.locator("a[href]").evaluate_all("(els)=>els.map(e=>e.href)")
+                                  baseline=set()
+                                  for href in links:
+                                      u=urlsplit(href)
+                                      if not live.same_origin(href) or u.query or u.fragment:
+                                          continue
+                                      pth=unquote(u.path)
+                                      if re.search(r"(?:^|/)(?:take|reserve|claim|release|solve|upload|delete|logout|cancel)(?:/|$)",pth,re.I):
+                                          continue
+                                      m=re.search(r"10\.\d{4,9}/[a-z0-9._;()/+:-]+$",pth,re.I)
+                                      if m:
+                                          baseline.add(m.group().casefold())
+                                  if not baseline:
+                                      print("STOP: baseline unavailable; refusing to label new requests")
+                                      return
+                                  for doi in sorted(baseline):
+                                      add(doi,"Existing")
+                                  initialized=True
+                                  print("BASELINE DOI count:",len(baseline),flush=True)
+                                  for frame in buffered:
+                                      receive(frame)
+                                  buffered.clear()
+                                  flush()
+                              started=time.monotonic()
+                              last_flush=started
+                              while not stop and time.monotonic()<deadline:
+                                  page.wait_for_timeout(1000)
+                                  now=time.monotonic()
+                                  if now-last_flush>=60:
+                                      flush()
+                                      last_flush=now
+                                  if not active and now-started>30:
+                                      break
+                                  if now-started>60:
+                                      delay=2
+                          except Exception as exc:
+                              print("Monitor reconnect:",type(exc).__name__,flush=True)
+                          finally:
+                              page.close()
+                              flush()
+                          if not stop and time.monotonic()<deadline:
+                              time.sleep(delay)
+                              delay=min(delay*2,60)
+                  finally:
+                      browser.close()
+                      flush()
+          live.observe=observe
+          raise SystemExit(live.main())
+          PY
+      - name: Final checkpoint
+        if: always()
+        run: |
+          if test -f requests.md; then
+            git add -- requests.md
+            git diff --cached --quiet || git commit -m "Save final DOI observations"
+            git push origin HEAD:main
+          fi
