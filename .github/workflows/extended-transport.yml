@@ -1,0 +1,218 @@
+name: Sci-Net extended transport observation
+on:
+  push:
+    paths:
+      - '.github/workflows/extended-transport.yml'
+  workflow_dispatch:
+permissions: {}
+jobs:
+  auth:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Install isolated browser tooling
+        run: |
+          python3 -m venv "$RUNNER_TEMP/scinet-observe"
+          "$RUNNER_TEMP/scinet-observe/bin/python" -m pip install --disable-pip-version-check playwright==1.51.0
+          "$RUNNER_TEMP/scinet-observe/bin/python" -m playwright install chromium
+      - name: Observe browser transports without submitting article actions
+        env:
+          SCINET_USERNAME: ${{ secrets.SCINET_USERNAME }}
+          SCINET_PASSWORD: ${{ secrets.SCINET_PASSWORD }}
+        run: |
+          "$RUNNER_TEMP/scinet-observe/bin/python" - <<'PY'
+          import os
+          import sys
+          import re
+          import json
+          import time
+          from collections import Counter
+          from playwright.sync_api import sync_playwright
+          from html.parser import HTMLParser
+          from urllib.parse import urljoin, urlsplit, urlencode
+          from urllib.request import Request, build_opener, HTTPCookieProcessor, HTTPRedirectHandler
+          from http.cookiejar import CookieJar
+          BASE = "https://sci-net.xyz/"
+          def same_origin(url):
+              u = urlsplit(url)
+              return u.scheme == "https" and u.netloc == "sci-net.xyz"
+          class SafeRedirect(HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  if not same_origin(newurl):
+                      raise ValueError("Cross-origin redirect blocked")
+                  return super().redirect_request(req, fp, code, msg, headers, newurl)
+          class Page(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.forms = []
+                  self.current = None
+                  self.logout = False
+                  self.challenge = False
+              def handle_starttag(self, tag, attrs):
+                  a = dict(attrs)
+                  if any(x in str(a.get("class","")).lower() + " " + str(a.get("src","")).lower() for x in ("captcha","turnstile")):
+                      self.challenge = True
+                  if tag == "form":
+                      self.current = (a, [])
+                      self.forms.append(self.current)
+                  if tag == "input" and self.current is not None:
+                      self.current[1].append(a)
+                  if tag == "a" and str(a.get("href","")).split("?")[0].rstrip("/").endswith(("/logout","/signout")):
+                      self.logout = True
+              def handle_endtag(self, tag):
+                  if tag == "form":
+                      self.current = None
+          def read_page(opener, url, data=None):
+              if not same_origin(url):
+                  raise ValueError("Cross-origin request blocked")
+              headers = {"User-Agent":"SciNet-OpenAccess-Bot/0.1"}
+              if data is not None:
+                  headers.update({"Origin":BASE.rstrip("/"),"Referer":BASE})
+              with opener.open(Request(url,data=data,headers=headers),timeout=20) as resp:
+                  p = Page()
+                  p.feed(resp.read(1000000).decode("utf-8",errors="replace"))
+                  return resp.status, resp.url, p
+          def login_forms(p):
+              return [(a, inputs) for a, inputs in p.forms if any(i.get("type","").lower()=="password" for i in inputs)]
+          def observe(jar, final_url):
+              counts = Counter()
+              shapes = Counter()
+              started = time.monotonic()
+              allowed_keys = {"event","type","action","data","payload","request","requests","doi","id","status","reservation","reserved","timestamp","count","message","result"}
+              def shape(value, depth=0):
+                  if depth >= 3:
+                      return type(value).__name__
+                  if isinstance(value,dict):
+                      known = sorted(k for k in value if k in allowed_keys)
+                      parts = [k+":"+shape(value[k],depth+1) for k in known]
+                      if len(value)>len(known):
+                          parts.append("other_fields")
+                      return "{"+",".join(parts)+"}"
+                  if isinstance(value,list):
+                      return "["+(shape(value[0],depth+1) if value else "")+"]"
+                  return type(value).__name__
+              def inspect_frame(payload):
+                  counts["ws_received"] += 1
+                  if isinstance(payload,bytes):
+                      payload = payload.decode("utf-8",errors="ignore")
+                  try:
+                      value = json.loads(payload)
+                      shapes[shape(value)] += 1
+                      counts["json_frames"] += 1
+                  except (ValueError, TypeError, RecursionError):
+                      counts["non_json_frames"] += 1
+                  if re.search(r"\b(?:request|requests|reservation|reserved)\b",payload,re.I):
+                      counts["ws_request_marker"] += 1
+                  if re.search(r"10\.\d{4,9}/[^\s\"<>]+",payload,re.I):
+                      counts["ws_doi_marker"] += 1
+              with sync_playwright() as p:
+                  browser = p.chromium.launch(headless=True)
+                  context = browser.new_context(service_workers="block")
+                  entries = []
+                  for c in jar:
+                      if c.domain.lstrip(".") != "sci-net.xyz":
+                          continue
+                      entry = {"name":c.name,"value":c.value,"domain":c.domain,"path":c.path,"secure":c.secure}
+                      if c.expires is not None:
+                          entry["expires"] = c.expires
+                      entries.append(entry)
+                  context.add_cookies(entries)
+                  def http_guard(route):
+                      request = route.request
+                      if not same_origin(request.url) or request.method not in ("GET","HEAD"):
+                          counts["blocked_http"] += 1
+                          route.abort()
+                      else:
+                          route.continue_()
+                  context.route("**/*",http_guard)
+                  page = context.new_page()
+                  def ws_guard(route):
+                      u = urlsplit(route.url)
+                      if u.scheme != "wss" or u.netloc != "sci-net.xyz":
+                          counts["blocked_ws"] += 1
+                          route.close()
+                          return
+                      counts["ws_same_origin"] += 1
+                      server = route.connect_to_server()
+                      def inbound(message):
+                          inspect_frame(message)
+                          route.send(message)
+                      server.on_message(inbound)
+                      def outbound(message):
+                          counts["ws_outbound_blocked"] += 1
+                      route.on_message(outbound)
+                  page.route_web_socket("**/*",ws_guard)
+                  def response_handler(response):
+                      request = response.request
+                      if request.resource_type in ("xhr","fetch","eventsource"):
+                          counts[request.resource_type] += 1
+                          if response.ok:
+                              counts[request.resource_type+"_ok"] += 1
+                          if re.search(r"(?:request|queue|demand)",urlsplit(response.url).path,re.I):
+                              counts["request_path_marker"] += 1
+                  page.on("response",response_handler)
+                  resp = page.goto(final_url,wait_until="domcontentloaded",timeout=25000)
+                  print("Browser page HTTP:",resp.status if resp else "unknown")
+                  print("Browser login form present:",bool(page.locator("input[type=password]").count()))
+                  for _ in range(6):
+                      page.wait_for_timeout(15000)
+                      print("WINDOW",round(time.monotonic()-started,1),"seconds; received:",counts["ws_received"],"DOI markers:",counts["ws_doi_marker"],flush=True)
+                  for pattern, n in shapes.most_common(12):
+                      print("JSON SHAPE:",pattern,"COUNT:",n)
+                  print("JSON frames:",counts["json_frames"])
+                  print("Non-JSON frames:",counts["non_json_frames"])
+                  print("Outbound application frames blocked:",counts["ws_outbound_blocked"])
+                  for key in ("ws_same_origin","ws_received","ws_request_marker","ws_doi_marker","xhr","xhr_ok","fetch","fetch_ok","eventsource","eventsource_ok","request_path_marker","blocked_http","blocked_ws"):
+                      print("OBS",key+":",counts[key])
+                  print("Observation window seconds: 90")
+                  browser.close()
+          def main():
+              user = os.environ.get("SCINET_USERNAME","")
+              password = os.environ.get("SCINET_PASSWORD","")
+              print("Username configured:", bool(user))
+              print("Password configured:", bool(password))
+              if not user or not password:
+                  return 1
+              jar = CookieJar()
+              opener = build_opener(SafeRedirect(), HTTPCookieProcessor(jar))
+              status, url, page = read_page(opener, BASE)
+              print("Public page HTTP:", status)
+              forms = login_forms(page)
+              print("Password forms:",len(forms))
+              if page.challenge or len(forms)!=1:
+                  print("STOP: challenge or ambiguous login form; no credentials submitted")
+                  return 2
+              attrs, inputs = forms[0]
+              target = urljoin(url, attrs.get("action") or url)
+              if attrs.get("method","get").lower()!="post" or not same_origin(target):
+                  print("STOP: unsupported login form")
+                  return 2
+              users = [i for i in inputs if i.get("name") and i.get("type","text").lower() in ("text","email") and not i.get("disabled") and "disabled" not in i]
+              passwords = [i for i in inputs if i.get("name") and i.get("type","").lower()=="password"]
+              if len(users)!=1 or len(passwords)!=1:
+                  print("STOP: ambiguous login fields")
+                  return 2
+              data = {i["name"]:i.get("value","") for i in inputs if i.get("name") and i.get("type","").lower()=="hidden" and "disabled" not in i}
+              data[users[0]["name"]] = user
+              data[passwords[0]["name"]] = password
+              print("Submitting one same-origin login attempt")
+              status, final_url, page = read_page(opener,target,urlencode(data).encode())
+              print("Login response HTTP:",status)
+              print("Password form remains:",bool(login_forms(page)))
+              print("Logout link detected:",page.logout)
+              if page.challenge:
+                  print("AUTH: challenge detected; stopped")
+                  return 3
+              if page.logout and not login_forms(page):
+                  print("AUTH: confirmed by logout link")
+                  observe(jar,final_url)
+                  print("No article buttons clicked or article HTTP writes permitted.")
+                  return 0
+              print("AUTH: not confirmed; no further attempts")
+              return 3
+          try:
+              sys.exit(main())
+          except Exception as exc:
+              print("AUTH: stopped due to",type(exc).__name__)
+              sys.exit(4)
+          PY
