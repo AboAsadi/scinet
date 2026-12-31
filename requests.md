@@ -1,6 +1,6 @@
 # Sci-Net DOI observations
 
-First observed inbound request-shaped events; not verified new requests. UTC timestamps.
+Persistent DOI history. Existing = initial list; New = explicit event marker (protocol not yet validated); Unverified first seen = unknown event. UTC timestamps.
 
 | First seen UTC | DOI | Event classification |
 |---|---|---|
