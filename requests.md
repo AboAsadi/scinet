@@ -41,3 +41,4 @@ Persistent DOI history. Existing = initial list; New = explicit event marker (pr
 | 2026-12-31T19:47:31.377+00:00 | 10.1007/s40272-024-00635-9 | Unverified first seen |
 | 2026-12-31T19:55:15.103+00:00 | 10.1007/s00784-024-05963-1 | Unverified first seen |
 | 2026-12-31T20:05:16.955+00:00 | 10.1111/aphw.70248 | Unverified first seen |
+| 2026-12-31T20:06:02.638+00:00 | 10.1016/j.biopsych.2025.02.419 | Unverified first seen |
