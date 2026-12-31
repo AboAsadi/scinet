@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   monitor:
-    if: github.run_number == 1 && github.run_attempt == 1
+    if: github.run_number == 2 && github.run_attempt == 1
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
@@ -25,7 +25,7 @@ jobs:
           from scinet_recovery import EVENT_LABELS
           src=Path(".github/workflows/verified-new-doi-monitor.yml").read_text()
           prefix="          import json, re, time, subprocess, signal"
-          start=src.index(prefix)
+          start=src.index("\n"+prefix)+1
           end=src.index("\n          PY",start)
           code=textwrap.dedent(src[start:end])
           compile(code,"monitor","exec")
