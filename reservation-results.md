@@ -2,3 +2,4 @@
 
 | UTC | DOI | Result |
 |---|---|---|
+| 2026-12-31T20:05:17.866402+00:00 | 10.1111/aphw.70248 | Exact detail unavailable; skipped |
