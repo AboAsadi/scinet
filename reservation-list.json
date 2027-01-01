@@ -18,6 +18,12 @@
       "doi": "10.1201/9781003759782-54",
       "observed": 1798827180.581097,
       "status": "confirmed_needs_upload"
+    },
+    {
+      "detail_url": "https://sci-net.xyz/10.4324/9781003603719",
+      "doi": "10.4324/9781003603719",
+      "observed": 1798828123.6703596,
+      "status": "confirmed_needs_upload"
     }
   ],
   "version": 1
