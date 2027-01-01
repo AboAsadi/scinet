@@ -15,7 +15,7 @@ import sqlite3
 import time
 from urllib.parse import quote, unquote, urljoin, urlsplit
 
-from scinet_events import parse_event, MAX_FRAME
+from scinet_events import parse_event_value, MAX_FRAME
 from scinet_recovery import event_kind_value, Recovery
 from scinet_link_resolution import build_index, resolve, doi_value, ACTION
 
@@ -31,13 +31,13 @@ def decode_frame(frame):
         value = json.loads(frame)
     except (ValueError, TypeError, UnicodeError, RecursionError):
         return None, None, "unknown"
-    event = parse_event(frame)
+    event = parse_event_value(value)
     if event is None and isinstance(value, dict):
         request = value.get("request")
         nested = request.get("request") if isinstance(request, dict) else None
         if isinstance(nested, dict):
             try:
-                event = parse_event(json.dumps({"request": nested}))
+                event = parse_event_value({"request": nested})
             except (ValueError, TypeError, RecursionError):
                 event = None
     return value, event, event_kind_value(value)

@@ -16,13 +16,7 @@ DOI = re.compile(r"10\.\d{4,9}/[^\s<>\x00-\x1f]+", re.I)
 class Observation:
     doi: str
 
-def parse_event(frame: str | bytes) -> Observation | None:
-    if not isinstance(frame, (str, bytes)) or len(frame) > MAX_FRAME:
-        return None
-    try:
-        value = json.loads(frame)
-    except (ValueError, UnicodeError, RecursionError):
-        return None
+def parse_event_value(value) -> Observation | None:
     if not isinstance(value, dict) or "ping" in value or "pong" in value:
         return None
     request = value.get("request")
@@ -35,6 +29,15 @@ def parse_event(frame: str | bytes) -> Observation | None:
     if len(doi) > 1024 or not DOI.fullmatch(doi):
         return None
     return Observation(doi.casefold())
+
+def parse_event(frame: str | bytes) -> Observation | None:
+    if not isinstance(frame, (str, bytes)) or len(frame) > MAX_FRAME:
+        return None
+    try:
+        value = json.loads(frame)
+    except (ValueError, UnicodeError, RecursionError):
+        return None
+    return parse_event_value(value)
 
 class ObservationStore:
     """Persistent DOI observations, not a queue of available reservations."""
