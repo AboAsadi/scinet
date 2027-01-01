@@ -109,6 +109,7 @@ def reserve_request(page, target, same_origin, permit, before_attempt):
     if not before_attempt():
         return "busy"
     started = time.monotonic()
+    verification_started = None
     action_status = []
     def on_response(response):
         if response.url == dest:
@@ -166,6 +167,7 @@ def reserve_direct(page, action_url, verify_url, same_origin, permit, before_att
     if not before_attempt():
         return "busy"
     started = time.monotonic()
+    verification_started = None
     action_status = []
     redirect_target = None
     try:
@@ -188,13 +190,14 @@ def reserve_direct(page, action_url, verify_url, same_origin, permit, before_att
             pass  # The server may have accepted the GET before the client timed out.
         finally:
             permit(None)
-        print("Direct reservation elapsed ms:", round((time.monotonic()-started)*1000), flush=True)
+        print("Direct action elapsed ms:", round((time.monotonic()-started)*1000), flush=True)
         print("Direct action responses:", action_status, flush=True)
         verify_target = verify_url or redirect_target
         if not verify_target or not same_origin(verify_target):
             return "uncertain"
         if metadata is not None:
             metadata["verify_url"] = verify_target
+        verification_started = time.monotonic()
 
         # Fast path: fetch the post-action HTML through the authenticated
         # context and inspect its server-rendered state. This avoids opening a
@@ -235,6 +238,11 @@ def reserve_direct(page, action_url, verify_url, same_origin, permit, before_att
     except Exception:
         return "uncertain"
     finally:
+        if verification_started is not None:
+            print("Direct verification elapsed ms:",
+                  round((time.monotonic()-verification_started)*1000), flush=True)
+        print("Direct reservation elapsed ms:",
+              round((time.monotonic()-started)*1000), flush=True)
         permit(None)
 
 

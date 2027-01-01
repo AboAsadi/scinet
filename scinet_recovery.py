@@ -50,11 +50,7 @@ class Recovery:
         self.auth_attempted = True
         return True
 
-def event_kind(frame):
-    try:
-        value=json.loads(frame)
-    except (ValueError,TypeError,RecursionError):
-        return 'unknown'
+def event_kind_value(value):
     if not isinstance(value,dict) or not isinstance(value.get('request'),dict):
         return 'unknown'
     outer=value['request']
@@ -75,3 +71,10 @@ def event_kind(frame):
     if labels=={'new_candidate'} and creation:
         return 'new_candidate'
     return next(iter(labels)) if len(labels)==1 and 'new_candidate' not in labels else 'unknown'
+
+def event_kind(frame):
+    try:
+        value=json.loads(frame)
+    except (ValueError,TypeError,RecursionError):
+        return 'unknown'
+    return event_kind_value(value)

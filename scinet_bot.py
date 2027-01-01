@@ -16,36 +16,47 @@ import time
 from urllib.parse import quote, unquote, urljoin, urlsplit
 
 from scinet_events import parse_event, MAX_FRAME
-from scinet_recovery import event_kind, Recovery
+from scinet_recovery import event_kind_value, Recovery
 from scinet_link_resolution import build_index, resolve, doi_value, ACTION
 
 
-EVENT_POLL_MS = 10
+EVENT_POLL_MS = 5
 
 
-def event_doi(frame):
+def decode_frame(frame):
+    """Decode one WebSocket frame once for all monitor decisions."""
     if not isinstance(frame, (str, bytes)) or len(frame) > MAX_FRAME:
-        return None
-    event = parse_event(frame)
-    if event is None:
-        try:
-            value = json.loads(frame)
-            request = value.get("request") if isinstance(value, dict) else None
-            if isinstance(request, dict) and isinstance(request.get("request"), dict):
-                event = parse_event(json.dumps({"request": request["request"]}))
-        except (ValueError, TypeError, RecursionError):
-            return None
-    return doi_value(event.doi) if event else None
-
-
-def event_key(frame):
-    """Return a stable key for one WebSocket event, independent of DOI history."""
-    if not isinstance(frame, (str, bytes)) or len(frame) > MAX_FRAME:
-        return None
+        return None, None, "unknown"
     try:
         value = json.loads(frame)
     except (ValueError, TypeError, UnicodeError, RecursionError):
-        return None
+        return None, None, "unknown"
+    event = parse_event(frame)
+    if event is None and isinstance(value, dict):
+        request = value.get("request")
+        nested = request.get("request") if isinstance(request, dict) else None
+        if isinstance(nested, dict):
+            try:
+                event = parse_event(json.dumps({"request": nested}))
+            except (ValueError, TypeError, RecursionError):
+                event = None
+    return value, event, event_kind_value(value)
+
+
+def event_doi(frame):
+    _, event, _ = decode_frame(frame)
+    return doi_value(event.doi) if event else None
+
+
+def event_key(frame, value=None):
+    """Return a stable key for one WebSocket event, independent of DOI history."""
+    if value is None:
+        if not isinstance(frame, (str, bytes)) or len(frame) > MAX_FRAME:
+            return None
+        try:
+            value = json.loads(frame)
+        except (ValueError, TypeError, UnicodeError, RecursionError):
+            return None
     if not isinstance(value, dict):
         return None
     request = value.get("request")
@@ -242,10 +253,10 @@ class Monitor:
             if len(self.buffer) < 1000 and isinstance(frame, (str, bytes)) and len(frame) <= 100000:
                 self.buffer.append(frame)
             return
-        doi = event_doi(frame)
+        value, event, kind = decode_frame(frame)
+        doi = doi_value(event.doi) if event else None
         if not doi:
             return
-        kind = event_kind(frame)
         label = "New candidate" if kind == "new_candidate" else (
             "Unverified first seen" if kind == "unknown" else "Existing event")
         first_seen = self.state.add(doi, label)
@@ -260,7 +271,7 @@ class Monitor:
             candidate_signal = True
         if not candidate_signal or not self.args.reserve_once or self.args.doi:
             return
-        key = event_key(frame)
+        key = event_key(frame, value)
         if not key or key in self.candidate_keys:
             return
         self.candidate_keys.add(key)
@@ -289,6 +300,7 @@ class Monitor:
         page = ctx.new_page()
         page.set_default_timeout(5000)
         page.set_default_navigation_timeout(12000)
+        print("EVENT to trial elapsed ms:", round((time.monotonic()-received_at)*1000), flush=True)
         def begin():
             self.attempted = True  # Never try a different article after a mutation is possible.
             return self.state.begin(doi)
