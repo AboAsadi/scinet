@@ -152,6 +152,17 @@ class StateTests(unittest.TestCase):
             self.assertEqual([x[0] for x in m.queue], [DOI])
             s.close()
 
+    def test_continuous_mode_queues_unverified_event_for_reserve_first(self):
+        with TemporaryDirectory() as temp:
+            s = State(Path(temp) / "state.sqlite")
+            args = SimpleNamespace(reserve_once=True, doi=None, continuous_reserve=True)
+            m = Monitor(args, s, {})
+            m.initialized = True
+            frame = json.dumps({"request": {"doi": DOI}})
+            m.receive(frame)
+            self.assertEqual([x[0] for x in m.queue], [DOI])
+            s.close()
+
     def test_confirmed_without_manifest_is_marked_needs_upload(self):
         with TemporaryDirectory() as temp:
             s = State(Path(temp) / "state.sqlite")

@@ -248,7 +248,14 @@ class Monitor:
         first_seen = self.state.add(doi, label)
         if first_seen or kind == "new_candidate":
             print("OBSERVED DOI:", doi, label, flush=True)
-        if kind != "new_candidate" or not self.args.reserve_once or self.args.doi:
+        candidate_signal = kind == "new_candidate"
+        if getattr(self.args, "continuous_reserve", False) and kind == "unknown":
+            # A request-shaped frame received after the baseline can be a real
+            # creation event whose server envelope omitted the creation marker.
+            # The live runner reserves first and lets the ledger/release step
+            # decide whether it is a duplicate.
+            candidate_signal = True
+        if not candidate_signal or not self.args.reserve_once or self.args.doi:
             return
         key = event_key(frame)
         if not key or key in self.candidate_keys:
@@ -257,6 +264,7 @@ class Monitor:
         can_queue = getattr(self.args, "continuous_reserve", False) or not self.attempted
         if can_queue and len(self.queue) < 100 and not any(item[0] == doi for item in self.queue):
             self.queue.append((doi, time.monotonic()))
+            print("CANDIDATE queued:", doi, label, flush=True)
 
     def permit(self, url):
         self.allowed_action = url
@@ -408,6 +416,7 @@ class Monitor:
                                 self.receive(frame)
                             self.buffer.clear()
                             self.queue.clear()  # Startup messages are not proof of new requests.
+                            self.candidate_keys.clear()
                             print("BASELINE DOI count:", len(baseline), flush=True)
                             if self.args.doi:
                                 self.trial(ctx, url, page, self.args.doi, time.monotonic())
