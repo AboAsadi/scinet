@@ -20,6 +20,9 @@ from scinet_recovery import event_kind, Recovery
 from scinet_link_resolution import build_index, resolve, doi_value, ACTION
 
 
+EVENT_POLL_MS = 50
+
+
 def event_doi(frame):
     if not isinstance(frame, (str, bytes)) or len(frame) > MAX_FRAME:
         return None
@@ -429,7 +432,7 @@ class Monitor:
                                 return 3
                         connected = time.monotonic()
                         while not self.stopped and time.monotonic() < deadline:
-                            page.wait_for_timeout(250)
+                            page.wait_for_timeout(EVENT_POLL_MS)
                             if self.queue and not self.attempted:
                                 doi, ts = self.queue.pop(0)
                                 self.trial(ctx, url, page, doi, ts)

@@ -4,6 +4,8 @@ import time
 from urllib.parse import urljoin
 
 LOCATOR = "a,button,input[type=submit],input[type=button],[role=button]"
+CLICK_SETTLE_MS = 120
+VERIFY_RETRY_DELAYS_MS = (0, 120, 250, 500)
 
 def controls(page):
     return page.evaluate("""() => {
@@ -106,7 +108,7 @@ def reserve_request(page, target, same_origin, permit, before_attempt):
         try:
             permit(dest)
             page.locator(LOCATOR).nth(row["i"]).click(timeout=5000, no_wait_after=True)
-            page.wait_for_timeout(900)
+            page.wait_for_timeout(CLICK_SETTLE_MS)
         except Exception:
             pass  # The server may have accepted the action even if the click timed out.
         finally:
@@ -116,10 +118,14 @@ def reserve_request(page, target, same_origin, permit, before_attempt):
         verify = page.context.new_page()
         try:
             response = verify.goto(target, wait_until="domcontentloaded", timeout=12000)
-            if (response and response.status == 200 and verify.url == target
-                and not verify.locator("input[type=password]").count()
-                and (state_snapshot(verify)[0] or own_state(verify))):
-                return "confirmed"
+            for delay in VERIFY_RETRY_DELAYS_MS:
+                if delay:
+                    verify.wait_for_timeout(delay)
+                    response = verify.reload(wait_until="domcontentloaded", timeout=12000)
+                if (response and response.status == 200 and verify.url == target
+                    and not verify.locator("input[type=password]").count()
+                    and (state_snapshot(verify)[0] or own_state(verify))):
+                    return "confirmed"
             return "uncertain"
         finally:
             verify.close()
@@ -158,7 +164,7 @@ def release_request(page, verify_url, same_origin, permit):
         try:
             permit(dest)
             page.locator(LOCATOR).nth(row["i"]).click(timeout=5000, no_wait_after=True)
-            page.wait_for_timeout(900)
+            page.wait_for_timeout(CLICK_SETTLE_MS)
         except Exception:
             pass
         finally:
@@ -168,11 +174,15 @@ def release_request(page, verify_url, same_origin, permit):
         verify = page.context.new_page()
         try:
             response = verify.goto(verify_url, wait_until="domcontentloaded", timeout=12000)
-            if (response and response.status == 200 and verify.url == verify_url
-                and not verify.locator("input[type=password]").count()
-                and not (state_snapshot(verify)[0] or own_state(verify))
-                and not release_controls(controls(verify))):
-                return "released"
+            for delay in VERIFY_RETRY_DELAYS_MS:
+                if delay:
+                    verify.wait_for_timeout(delay)
+                    response = verify.reload(wait_until="domcontentloaded", timeout=12000)
+                if (response and response.status == 200 and verify.url == verify_url
+                    and not verify.locator("input[type=password]").count()
+                    and not (state_snapshot(verify)[0] or own_state(verify))
+                    and not release_controls(controls(verify))):
+                    return "released"
             return "uncertain"
         finally:
             verify.close()
