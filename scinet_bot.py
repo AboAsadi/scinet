@@ -2,7 +2,8 @@
 
 Default mode is observation only. Live reservations require an explicit one-shot
 flag. A PDF manifest is optional: the bot can reserve first and leave the upload
-to the account owner. No uploads or automatic git pushes.
+to the account owner. Successful reservations and duplicate releases are written
+to a small JSON ledger; the workflow may commit that ledger to the repository.
 """
 import argparse
 import hashlib
@@ -95,6 +96,14 @@ class State:
                             (doi, result, self.clock()))
         print("RESERVATION:", doi, result, flush=True)
 
+    def release(self, doi, result):
+        """Clear the local active slot only after the site confirmed release."""
+        with self.db:
+            self.db.execute("DELETE FROM active_claim WHERE doi=?", (doi,))
+            self.db.execute("INSERT INTO results VALUES(?,?,?)",
+                            (doi, result, self.clock()))
+        print("RESERVATION:", doi, result, flush=True)
+
     def reconcile(self):
         with self.db:
             self.db.execute("DELETE FROM active_claim")
@@ -130,6 +139,54 @@ def verified_paper(doi, entries, base):
         return False
 
 
+class ReservationLedger:
+    """A repository-friendly history of successful claims and duplicate releases."""
+
+    DUPLICATE_STATUSES = frozenset({
+        "confirmed", "confirmed_needs_upload", "uploaded", "duplicate_released",
+    })
+
+    def __init__(self, path, clock=time.time):
+        self.path = Path(path)
+        self.clock = clock
+        self.entries = []
+        if self.path.is_file():
+            value = json.loads(self.path.read_text())
+            if isinstance(value, dict):
+                value = value.get("reservations", [])
+            if not isinstance(value, list):
+                raise ValueError("Reservation list must contain an array")
+            self.entries = [item for item in value if isinstance(item, dict)]
+
+    def contains(self, doi):
+        normalized = doi_value(doi)
+        return any(
+            doi_value(item.get("doi", "")) == normalized
+            and item.get("status") in self.DUPLICATE_STATUSES
+            for item in self.entries
+        )
+
+    def record(self, doi, status, detail_url=None, reason=None):
+        item = {
+            "doi": doi_value(doi),
+            "status": status,
+            "observed": self.clock(),
+        }
+        if detail_url:
+            item["detail_url"] = detail_url
+        if reason:
+            item["reason"] = reason
+        self.entries.append(item)
+        self.save()
+
+    def save(self):
+        self.path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        payload = {"version": 1, "reservations": self.entries}
+        temporary = self.path.with_name(self.path.name + ".tmp")
+        temporary.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        temporary.replace(self.path)
+
+
 def current_index(page):
     anchors = page.locator("a[href]").evaluate_all(
         "(els)=>els.map(e=>[e.href,e.innerText||e.textContent||''])")
@@ -137,10 +194,11 @@ def current_index(page):
 
 
 class Monitor:
-    def __init__(self, args, state, manifest):
+    def __init__(self, args, state, manifest, ledger=None):
         self.args = args
         self.state = state
         self.manifest = manifest
+        self.ledger = ledger
         self.stopped = False
         self.initialized = False
         self.buffer = []
@@ -174,10 +232,11 @@ class Monitor:
         self.allowed_action = url
 
     def trial(self, ctx, landing, monitor_page, doi, received_at):
-        from scinet_browser_reservation import reserve_request, own_state, state_snapshot
+        from scinet_browser_reservation import reserve_request, release_request, own_state, state_snapshot
         import scinet_live_monitor as live
         if self.attempted or not self.args.reserve_once:
             return
+        duplicate = bool(self.ledger and self.ledger.contains(doi))
         # A paper file is optional at reservation time. If a reviewed manifest is
         # present, it is checked after the reservation succeeds; it never blocks
         # the user's chance to claim the request.
@@ -215,13 +274,34 @@ class Monitor:
 
             print("DETAIL resolved elapsed ms:", round((time.monotonic()-received_at)*1000), flush=True)
             result = reserve_request(page, target, live.same_origin, self.permit, begin)
-            if result == "confirmed" and not paper_ready:
-                result = "confirmed_needs_upload"
-            self.outcome = result
-            if result in ("confirmed", "confirmed_needs_upload", "uncertain"):
-                self.state.finish(doi, result)
+            if result == "confirmed" and duplicate:
+                released = release_request(page, target, live.same_origin, self.permit)
+                if released == "released":
+                    result = "duplicate_released"
+                    self.state.release(doi, result)
+                    if self.ledger:
+                        self.ledger.record(doi, result, target,
+                                          "DOI was already present in reservation-list.json")
+                    print("DUPLICATE:", doi, "released; continuing", flush=True)
+                    # The site confirmed that the slot is free, so another
+                    # candidate may safely be attempted in this run.
+                    self.attempted = False
+                elif released == "not_available":
+                    result = "duplicate_release_unavailable"
+                    self.state.finish(doi, result)
+                else:
+                    result = "duplicate_release_uncertain"
+                    self.state.finish(doi, result)
             else:
-                self.state.record(doi, result)
+                if result == "confirmed" and not paper_ready:
+                    result = "confirmed_needs_upload"
+                if result in ("confirmed", "confirmed_needs_upload", "uncertain"):
+                    self.state.finish(doi, result)
+                else:
+                    self.state.record(doi, result)
+                if result in ("confirmed", "confirmed_needs_upload") and self.ledger:
+                    self.ledger.record(doi, result, target)
+            self.outcome = result
             if result in ("already_owned", "busy"):
                 self.attempted = True
         except Exception as exc:
@@ -235,6 +315,7 @@ class Monitor:
         from playwright.sync_api import sync_playwright
         import scinet_live_monitor as live
         deadline = time.monotonic() + self.args.duration
+        success = ("confirmed", "confirmed_needs_upload", "duplicate_released")
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
             try:
@@ -300,12 +381,12 @@ class Monitor:
                             print("BASELINE DOI count:", len(baseline), flush=True)
                             if self.args.doi:
                                 self.trial(ctx, url, page, self.args.doi, time.monotonic())
-                                return 0 if self.outcome in ("confirmed", "confirmed_needs_upload") else 3
+                                return 0 if self.outcome in success else 3
                             if self.args.first_existing:
                                 for doi in sorted(baseline):
                                     self.trial(ctx, url, page, doi, time.monotonic())
                                     if self.attempted:
-                                        return 0 if self.outcome in ("confirmed", "confirmed_needs_upload") else 3
+                                        return 0 if self.outcome in success else 3
                                 return 3
                         connected = time.monotonic()
                         while not self.stopped and time.monotonic() < deadline:
@@ -314,7 +395,7 @@ class Monitor:
                                 doi, ts = self.queue.pop(0)
                                 self.trial(ctx, url, page, doi, ts)
                             if self.attempted:
-                                return 0 if self.outcome in ("confirmed", "confirmed_needs_upload") else 3
+                                return 0 if self.outcome in success else 3
                             if not active and time.monotonic()-connected > 30:
                                 break
                             if active and time.monotonic()-connected > 60:
@@ -343,6 +424,8 @@ def main(argv=None):
     parser.add_argument("--duration", type=int, default=350*60, help="maximum observation seconds")
     parser.add_argument("--state-dir", type=Path, default=Path("state"))
     parser.add_argument("--history", type=Path, default=Path("requests.md"))
+    parser.add_argument("--reservation-list", type=Path, default=Path("reservation-list.json"),
+                        help="persistent JSON list used to detect previously reserved DOIs")
     parser.add_argument("--reserve-once", action="store_true", help="enable one real reservation; paper may be uploaded afterward")
     parser.add_argument("--manifest", type=Path, help="local DOI-keyed reviewed PDF manifest")
     parser.add_argument("--doi", type=parse_doi_arg, help="test an exact existing DOI instead of waiting")
@@ -367,7 +450,8 @@ def main(argv=None):
             return 0
         state.seed(args.history)
         manifest = load_manifest(args.manifest) if args.manifest else {}
-        monitor = Monitor(args, state, manifest)
+        ledger = ReservationLedger(args.reservation_list)
+        monitor = Monitor(args, state, manifest, ledger)
         signal.signal(signal.SIGINT, monitor.stop)
         signal.signal(signal.SIGTERM, monitor.stop)
         import scinet_live_monitor as live

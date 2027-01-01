@@ -5,9 +5,9 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 from types import SimpleNamespace
-from scinet_bot import State, Monitor, event_doi, verified_paper, main
+from scinet_bot import State, Monitor, ReservationLedger, event_doi, verified_paper, main
 from scinet_recovery import event_kind
-from scinet_browser_reservation import select_take, reserve_request
+from scinet_browser_reservation import select_take, select_release, reserve_request
 
 DOI = "10.1234/example"
 URL = "https://sci-net.xyz/paper/10.1234/example"
@@ -39,6 +39,16 @@ class ParserTests(unittest.TestCase):
         self.assertIsNone(event_doi('{"request":{"doi":"10.1234/x y"}}'))
 
 class StateTests(unittest.TestCase):
+    def test_reservation_ledger_roundtrip_and_duplicate_lookup(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "reservation-list.json"
+            ledger = ReservationLedger(path, clock=lambda: 123.0)
+            self.assertFalse(ledger.contains(DOI))
+            ledger.record(DOI, "confirmed_needs_upload")
+            loaded = ReservationLedger(path)
+            self.assertTrue(loaded.contains(DOI))
+            self.assertEqual(loaded.entries[-1]["status"], "confirmed_needs_upload")
+
     def test_dedup_and_pending_survives_restart(self):
         with TemporaryDirectory() as temp:
             path = Path(temp)/"state.sqlite"
@@ -142,12 +152,44 @@ class StateTests(unittest.TestCase):
             self.assertEqual(row[0], "confirmed_needs_upload")
             s.close()
 
+    def test_duplicate_is_released_and_slot_becomes_available(self):
+        with TemporaryDirectory() as temp:
+            base = Path(temp)
+            s = State(base / "state.sqlite")
+            ledger = ReservationLedger(base / "reservation-list.json")
+            ledger.record(DOI, "confirmed")
+            args = SimpleNamespace(reserve_once=True, doi=DOI, manifest=None)
+            m = Monitor(args, s, {}, ledger)
+            ctx, page = Mock(), Mock()
+            page.url = URL
+            page.goto.return_value.status = 200
+            page.locator.return_value.count.return_value = 0
+            ctx.new_page.return_value = page
+            def reserve_stub(*call_args):
+                self.assertTrue(call_args[-1]())
+                return "confirmed"
+            with patch("scinet_bot.current_index", return_value={DOI: {URL}}), \
+                 patch("scinet_bot.resolve", return_value=(URL, "unique")), \
+                 patch("scinet_browser_reservation.reserve_request", side_effect=reserve_stub), \
+                 patch("scinet_browser_reservation.release_request", return_value="released"):
+                m.trial(ctx, URL, page, DOI, 0)
+            self.assertEqual(m.outcome, "duplicate_released")
+            self.assertIsNone(s.db.execute("SELECT * FROM active_claim").fetchone())
+            self.assertEqual(ledger.entries[-1]["status"], "duplicate_released")
+            s.close()
+
 class BrowserAdapterTests(unittest.TestCase):
     def test_select_unambiguous(self):
         self.assertEqual(select_take([row()], URL, origin)[1], DEST)
         for rows in ([row(),row(i=1)], [row(visible=False)], [row(release=True)],
                      [row(href="https://elsewhere.test/take")], [row(handler=True)]):
             self.assertIsNone(select_take(rows, URL, origin))
+
+    def test_select_release_requires_one_same_origin_control(self):
+        release = row(release=True, take=False, href=DEST)
+        self.assertEqual(select_release([release], URL, origin)[1], DEST)
+        self.assertIsNone(select_release([release, dict(release, i=1)], URL, origin))
+        self.assertIsNone(select_release([row(release=True, href="https://elsewhere.test/release")], URL, origin))
     def run_adapter(self, owned, grant=True, crash=False):
         page, verify = Mock(), Mock()
         page.url = verify.url = URL

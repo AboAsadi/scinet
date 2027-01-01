@@ -2,14 +2,14 @@
 
 The latest workflow logic now lives in ordinary Python modules, independent of GitHub Actions:
 
-- `scinet_bot.py`: CLI, WebSocket events, initial baseline, durable DOI deduplication, bounded reconnect with backoff and one-shot orchestration.
+- `scinet_bot.py`: CLI, WebSocket events, initial baseline, durable DOI deduplication, bounded reconnect with backoff, one-shot orchestration and duplicate cleanup.
 - `scinet_browser_reservation.py`: the browser reservation adapter (the previously demonstrated hand-icon click), exact-link verification and account-specific confirmation.
 - `scinet_link_resolution.py`: exact DOI-to-visible-detail-link resolution.
 - `scinet_recovery.py`: explicit creation-event classification plus recovery policy.
 - `scinet_live_monitor.py`: existing authenticated session and diagnostic monitor.
 - `scinet_reservation.py`: existing independent local simulation.
 
-The historical `requests.md` and `reservation-results.md` are preserved. The new program seeds its history from the former and stores new observations and reservation outcomes in local `state/scinet.sqlite`. It never pushes logs or files to GitHub. Inspect the database with SQLite.
+The historical `requests.md` and `reservation-results.md` are preserved. The new program seeds its history from the former, stores observations and reservation outcomes in local `state/scinet.sqlite`, and writes successful claims to `reservation-list.json`. A DOI already in that list is still reserved first; after the site confirms the claim, the bot uses the visible return/cancel control to release it and records `duplicate_released`. A confirmed release frees the one-account slot so the monitor can continue with the next candidate.
 
 ## Ubuntu setup
 
@@ -44,7 +44,9 @@ A real reservation is explicitly opt-in. The PDF manifest is optional. When it i
 }
 ```
 
-To select an exact known DOI from the visible list, use --reserve-once --doi DOI. To test one current request without waiting for a new event, use --reserve-once --first-existing. Without either selector, live mode waits for an explicit creation event. At most one actual attempt is permitted per execution. The local SQLite slot is recorded before the click and an uncertain result blocks future attempts, including on restart. After independently confirming the account has no active reservation, `--reconcile-released` clears the local slot; it does not change anything on Sci-Net. Do not run multiple instances against the same account.
+To select an exact known DOI from the visible list, use --reserve-once --doi DOI. To test one current request without waiting for a new event, use --reserve-once --first-existing. Without either selector, live mode waits for an explicit creation event. A duplicate is reserved first, then released only after the site confirms the reservation; a confirmed release lets the monitor continue with the next candidate. An uncertain release keeps the local slot blocked. After independently confirming the account has no active reservation, `--reconcile-released` clears the local slot; it does not change anything on Sci-Net. Do not run multiple instances against the same account.
+
+`reservation-list.json` is the durable duplicate list. Each entry contains the DOI, status, timestamp and (when known) the detail URL. The GitHub Actions workflow commits only this DOI/status list after a run; it never writes credentials or PDF files.
 
 The readiness check verifies a PDF signature, SHA-256 and locally reviewed evidence. It does not independently establish a file's contents, completeness or license.
 

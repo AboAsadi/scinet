@@ -22,7 +22,7 @@ def controls(page):
             if(a.contains(h) || (a.nextElementSibling && a.nextElementSibling.contains(h)) || (a.previousElementSibling && a.previousElementSibling.contains(h))) {near=true;break;}
           }
         }
-        const release=/\\b(unreserve|release request|cancel reservation|give up|drop request|stop solving|untake)\\b/i.test(label+' '+action);
+        const release=/\\b(unreserve|release request|cancel|give up|drop request|stop solving|untake|return request|return)\\b/i.test(label+' '+action);
         const take=/\\b(take|reserve|claim|grab|hand|fist)\\b/i.test(label+' '+action)||/take[_-]?request|reserve[_-]?request|claim[_-]?request/i.test(label+' '+action);
         const exclude=/\\b(upload|logout|delete|download|search)\\b/i.test(action+' '+label);
         const visible=!!e.getClientRects().length&&!e.disabled&&e.getAttribute('aria-disabled')!=='true';
@@ -35,6 +35,18 @@ def own_state(page):
     return any(x in text for x in phrases)
 def release_controls(rows):
     return [r for r in rows if r["release"] and r["visible"] and not r["exclude"]]
+
+def select_release(rows, url, same_origin):
+    """Return one explicit release control; never guess a cancellation URL."""
+    valid = [r for r in rows if r["release"] and r["visible"] and not r["exclude"]
+             and r["tag"] in ("a", "button", "input") and (r["href"] or r["action"])]
+    if len(valid) != 1:
+        return None
+    row = valid[0]
+    dest = urljoin(url, row["href"] or row["action"])
+    if not same_origin(dest) or row["handler"]:
+        return None
+    return row, dest
 def state_snapshot(page):
     text=" ".join(page.locator("body").inner_text(timeout=5000).lower().split())
     # The earlier audit observed "you ... solving this request until".
@@ -108,6 +120,59 @@ def reserve_request(page, target, same_origin, permit, before_attempt):
                 and not verify.locator("input[type=password]").count()
                 and (state_snapshot(verify)[0] or own_state(verify))):
                 return "confirmed"
+            return "uncertain"
+        finally:
+            verify.close()
+    except Exception:
+        return "uncertain"
+    finally:
+        permit(None)
+
+
+def release_request(page, verify_url, same_origin, permit):
+    """Release the current reservation once and verify that it is gone.
+
+    The page is expected to show the account's active reservation. A release is
+    only attempted when exactly one visible control is positively labelled as a
+    return/cancel action. There are no retries after an uncertain click.
+    """
+    if not same_origin(page.url) or not same_origin(verify_url):
+        return "detail_unavailable"
+    selected = select_release(controls(page), page.url, same_origin)
+    if selected is None:
+        return "not_available"
+    row, dest = selected
+    started = time.monotonic()
+    action_status = []
+    def on_response(response):
+        if response.url == dest:
+            action_status.append((response.request.method, response.status))
+    page.on("response", on_response)
+    def dialog_handler(dialog):
+        if dialog.type == "confirm" and re.search(r"\\b(return|release|cancel|give up)\\b", dialog.message.lower()):
+            dialog.accept()
+        else:
+            dialog.dismiss()
+    page.on("dialog", dialog_handler)
+    try:
+        try:
+            permit(dest)
+            page.locator(LOCATOR).nth(row["i"]).click(timeout=5000, no_wait_after=True)
+            page.wait_for_timeout(900)
+        except Exception:
+            pass
+        finally:
+            permit(None)
+        print("Release click elapsed ms:", round((time.monotonic()-started)*1000), flush=True)
+        print("Release responses:", action_status, flush=True)
+        verify = page.context.new_page()
+        try:
+            response = verify.goto(verify_url, wait_until="domcontentloaded", timeout=12000)
+            if (response and response.status == 200 and verify.url == verify_url
+                and not verify.locator("input[type=password]").count()
+                and not (state_snapshot(verify)[0] or own_state(verify))
+                and not release_controls(controls(verify))):
+                return "released"
             return "uncertain"
         finally:
             verify.close()
