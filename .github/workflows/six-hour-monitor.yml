@@ -41,6 +41,7 @@ jobs:
           .venv/bin/python -u scinet_bot.py \
             --reserve-once \
             --continuous-reserve \
+            --direct-reserve \
             --duration "$DURATION" \
             --state-dir "$RUNNER_TEMP/scinet-state" \
             --reservation-list reservation-list.json

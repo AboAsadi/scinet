@@ -13,7 +13,7 @@ import random
 import signal
 import sqlite3
 import time
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 from scinet_events import parse_event, MAX_FRAME
 from scinet_recovery import event_kind, Recovery
@@ -273,7 +273,7 @@ class Monitor:
         self.allowed_action = url
 
     def trial(self, ctx, landing, monitor_page, doi, received_at):
-        from scinet_browser_reservation import reserve_request, release_request, own_state, state_snapshot
+        from scinet_browser_reservation import reserve_direct, reserve_request, release_request, own_state, state_snapshot
         import scinet_live_monitor as live
         if self.attempted or not self.args.reserve_once:
             return
@@ -289,8 +289,65 @@ class Monitor:
         page = ctx.new_page()
         page.set_default_timeout(5000)
         page.set_default_navigation_timeout(12000)
+        def begin():
+            self.attempted = True  # Never try a different article after a mutation is possible.
+            return self.state.begin(doi)
         try:
             target, status = resolve(current_index(monitor_page), doi)
+            if getattr(self.args, "direct_reserve", False):
+                action_url = urljoin(landing, "/take/" + quote(doi, safe="/"))
+                print("DIRECT endpoint:", action_url, flush=True)
+                result = reserve_direct(page, action_url,
+                                        target if status == "unique" else landing,
+                                        live.same_origin, self.permit, begin)
+                if result == "confirmed" and duplicate:
+                    if status != "unique":
+                        target, status = resolve(current_index(page), doi)
+                    if status == "unique" and page.url != target:
+                        response = page.goto(target, wait_until="domcontentloaded")
+                        if not response or response.status != 200 or page.url != target:
+                            status = "unavailable"
+                    if not target or target == landing:
+                        result = "duplicate_release_unavailable"
+                        self.state.finish(doi, result)
+                    elif status != "unique":
+                        result = "duplicate_release_unavailable"
+                        self.state.finish(doi, result)
+                    else:
+                        released = release_request(page, target, live.same_origin, self.permit)
+                        if released == "released":
+                            result = "duplicate_released"
+                            self.state.release(doi, result)
+                            if self.ledger:
+                                self.ledger.record(doi, result, target,
+                                                  "DOI was already present in reservation-list.json")
+                            print("DUPLICATE:", doi, "released; continuing", flush=True)
+                            self.attempted = False
+                        elif released == "not_available":
+                            result = "duplicate_release_unavailable"
+                            self.state.finish(doi, result)
+                        else:
+                            result = "duplicate_release_uncertain"
+                            self.state.finish(doi, result)
+                elif result == "confirmed" and not paper_ready:
+                    result = "confirmed_needs_upload"
+                if result in ("confirmed", "confirmed_needs_upload"):
+                    self.state.finish(doi, result)
+                    if self.ledger:
+                        self.ledger.record(doi, result, target)
+                elif result not in ("duplicate_released", "duplicate_release_unavailable", "duplicate_release_uncertain"):
+                    self.state.record(doi, result)
+                self.outcome = result
+                if (result == "not_available"
+                        and getattr(self.args, "continuous_reserve", False)):
+                    # No own state and no visible take control means this
+                    # candidate is gone; clear only the pending local slot and
+                    # continue listening for the next event.
+                    self.state.reconcile()
+                    self.attempted = False
+                if result in ("already_owned", "busy"):
+                    self.attempted = True
+                return
             if status == "missing":
                 response = page.goto(landing, wait_until="domcontentloaded")
                 if not response or response.status != 200 or page.locator("input[type=password]").count():
@@ -308,10 +365,6 @@ class Monitor:
             if not response or response.status != 200 or page.url != target or page.locator("input[type=password]").count():
                 self.state.record(doi, "detail_unavailable")
                 return
-
-            def begin():
-                self.attempted = True  # Never try a different article after a mutation is possible.
-                return self.state.begin(doi)
 
             print("DETAIL resolved elapsed ms:", round((time.monotonic()-received_at)*1000), flush=True)
             result = reserve_request(page, target, live.same_origin, self.permit, begin)
@@ -477,6 +530,8 @@ def main(argv=None):
                         help="try the first available existing request once")
     parser.add_argument("--continuous-reserve", action="store_true",
                         help="stay connected and reserve each new candidate event")
+    parser.add_argument("--direct-reserve", action="store_true",
+                        help="use the observed same-origin /take/<DOI> endpoint before detail navigation")
     parser.add_argument("--reconcile-released", action="store_true", help="clear local slot only after checking account has no active reservation")
     args = parser.parse_args(argv)
     if args.duration < 1:
@@ -489,6 +544,8 @@ def main(argv=None):
         parser.error("--continuous-reserve requires --reserve-once")
     if args.continuous_reserve and (args.doi is not None or args.first_existing):
         parser.error("--continuous-reserve cannot be combined with --doi or --first-existing")
+    if args.direct_reserve and not args.reserve_once:
+        parser.error("--direct-reserve requires --reserve-once")
     if args.doi is not None and args.first_existing:
         parser.error("--doi and --first-existing are mutually exclusive")
     args.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)

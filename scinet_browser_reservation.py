@@ -135,6 +135,62 @@ def reserve_request(page, target, same_origin, permit, before_attempt):
         permit(None)
 
 
+def reserve_direct(page, action_url, verify_url, same_origin, permit, before_attempt):
+    """Send the observed /take/<DOI> GET before opening the detail page.
+
+    The endpoint pattern is grounded in live, read-only control inspection. The
+    server remains authoritative: the response is followed by an independent
+    account-state verification, and no retry is sent after an uncertain result.
+    """
+    if not same_origin(action_url) or (verify_url and not same_origin(verify_url)):
+        return "detail_unavailable"
+    if not before_attempt():
+        return "busy"
+    started = time.monotonic()
+    action_status = []
+    try:
+        try:
+            permit(action_url)
+            # The audit found a same-origin GET anchor at /take/<DOI>. Use the
+            # browser context request API so a redirect cannot cause an extra
+            # page request or be blocked by the navigation allowlist. The
+            # context shares the authenticated browser cookies.
+            response = page.context.request.get(
+                action_url, timeout=12000, max_redirects=0
+            )
+            action_status.append(("GET", response.status))
+        except Exception:
+            pass  # The server may have accepted the GET before the client timed out.
+        finally:
+            permit(None)
+        print("Direct reservation elapsed ms:", round((time.monotonic()-started)*1000), flush=True)
+        print("Direct action responses:", action_status, flush=True)
+        verify_target = verify_url or page.url
+        if not same_origin(verify_target):
+            return "detail_unavailable"
+        # Keep the original page on the verified detail so a duplicate claim
+        # can be released immediately without a second navigation or another
+        # reservation attempt.
+        response = page.goto(verify_target, wait_until="domcontentloaded", timeout=12000)
+        for delay in VERIFY_RETRY_DELAYS_MS:
+            if delay:
+                page.wait_for_timeout(delay)
+                response = page.reload(wait_until="domcontentloaded", timeout=12000)
+            if not response or response.status != 200 or page.url != verify_target:
+                continue
+            if page.locator("input[type=password]").count():
+                return "detail_unavailable"
+            if state_snapshot(page)[0] or own_state(page):
+                return "confirmed"
+            if not select_take(controls(page), page.url, same_origin):
+                return "not_available"
+        return "uncertain"
+    except Exception:
+        return "uncertain"
+    finally:
+        permit(None)
+
+
 def release_request(page, verify_url, same_origin, permit):
     """Release the current reservation once and verify that it is gone.
 

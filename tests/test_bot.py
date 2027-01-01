@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 from types import SimpleNamespace
 from scinet_bot import State, Monitor, ReservationLedger, event_doi, verified_paper, main
 from scinet_recovery import event_kind
-from scinet_browser_reservation import select_take, select_release, reserve_request
+from scinet_browser_reservation import select_take, select_release, reserve_request, reserve_direct
 
 DOI = "10.1234/example"
 URL = "https://sci-net.xyz/paper/10.1234/example"
@@ -213,6 +213,27 @@ class StateTests(unittest.TestCase):
             self.assertEqual(ledger.entries[-1]["status"], "duplicate_released")
             s.close()
 
+    def test_monitor_direct_endpoint_marks_confirmed_needs_upload(self):
+        with TemporaryDirectory() as temp:
+            s = State(Path(temp) / "state.sqlite")
+            args = SimpleNamespace(reserve_once=True, doi=DOI, manifest=None,
+                                   continuous_reserve=True, direct_reserve=True)
+            m = Monitor(args, s, {})
+            ctx, page = Mock(), Mock()
+            page.url = URL
+            ctx.new_page.return_value = page
+            def reserve_stub(*call_args):
+                self.assertTrue(call_args[-1]())
+                return "confirmed"
+            with patch("scinet_bot.current_index", return_value={DOI: {URL}}), \
+                 patch("scinet_bot.resolve", return_value=(URL, "unique")), \
+                 patch("scinet_browser_reservation.reserve_direct", side_effect=reserve_stub):
+                m.trial(ctx, URL, page, DOI, 0)
+            self.assertEqual(m.outcome, "confirmed_needs_upload")
+            row = s.db.execute("SELECT status FROM active_claim WHERE slot=1").fetchone()
+            self.assertEqual(row[0], "confirmed_needs_upload")
+            s.close()
+
 class BrowserAdapterTests(unittest.TestCase):
     def test_select_unambiguous(self):
         self.assertEqual(select_take([row()], URL, origin)[1], DEST)
@@ -254,3 +275,30 @@ class BrowserAdapterTests(unittest.TestCase):
         result,click,_,_ = self.run_adapter(False,grant=False)
         self.assertEqual(result,"busy")
         click.assert_not_called()
+
+    def run_direct(self, owned, grant=True):
+        page = Mock()
+        page.url = URL
+        page.context.request.get.return_value.status = 302
+        page.goto.return_value.status = 200
+        page.locator.return_value.count.return_value = 0
+        permit, begin = Mock(), Mock(return_value=grant)
+        with patch("scinet_browser_reservation.controls", return_value=[row()]), \
+             patch("scinet_browser_reservation.own_state", return_value=False), \
+             patch("scinet_browser_reservation.state_snapshot", return_value=(owned, [])):
+            result = reserve_direct(page, DEST, URL, origin, permit, begin)
+        return result, page, permit, begin
+
+    def test_direct_confirmed_uses_one_context_get(self):
+        result, page, permit, begin = self.run_direct(True)
+        self.assertEqual(result, "confirmed")
+        page.context.request.get.assert_called_once_with(DEST, timeout=12000, max_redirects=0)
+        page.goto.assert_called_once_with(URL, wait_until="domcontentloaded", timeout=12000)
+        begin.assert_called_once()
+        self.assertEqual(permit.call_args_list[-1].args, (None,))
+
+    def test_direct_busy_sends_no_request(self):
+        result, page, _, begin = self.run_direct(False, grant=False)
+        self.assertEqual(result, "busy")
+        page.context.request.get.assert_not_called()
+        begin.assert_called_once()
