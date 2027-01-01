@@ -1,0 +1,117 @@
+"""Browser UI adapter extracted from the confirmed one-shot reservation workflow."""
+import re
+import time
+from urllib.parse import urljoin
+
+LOCATOR = "a,button,input[type=submit],input[type=button],[role=button]"
+
+def controls(page):
+    return page.evaluate("""() => {
+      const text = x => (x||'').replace(/\\s+/g,' ').trim().toLowerCase();
+      const all = [...document.querySelectorAll('a,button,input[type=submit],input[type=button],[role=button]')];
+      const help = [...document.querySelectorAll('body *')].filter(e=>text(e.textContent).includes('take request for solving') && ![...e.children].some(c=>text(c.textContent).includes('take request for solving')));
+      return all.map((e,i)=>{
+        const form=e.closest('form');
+        const imgs=[...e.querySelectorAll('img')].map(x=>[x.getAttribute('src'),x.alt,x.title].join(' ')).join(' ');
+        const label=[e.textContent,e.getAttribute('title'),e.getAttribute('aria-label'),e.getAttribute('name'),e.getAttribute('value'),e.getAttribute('id'),e.className,imgs].join(' ').toLowerCase();
+        const action=e.getAttribute('href')||(form&&form.getAttribute('action'))||'';
+        let near=false;
+        for(const h of help) {
+          let a=e;
+          for(let d=0;d<3&&a;d++,a=a.parentElement) {
+            if(a.contains(h) || (a.nextElementSibling && a.nextElementSibling.contains(h)) || (a.previousElementSibling && a.previousElementSibling.contains(h))) {near=true;break;}
+          }
+        }
+        const release=/\\b(unreserve|release request|cancel reservation|give up|drop request|stop solving|untake)\\b/i.test(label+' '+action);
+        const take=/\\b(take|reserve|claim|grab|hand|fist)\\b/i.test(label+' '+action)||/take[_-]?request|reserve[_-]?request|claim[_-]?request/i.test(label+' '+action);
+        const exclude=/\\b(upload|logout|delete|download|search)\\b/i.test(action+' '+label);
+        const visible=!!e.getClientRects().length&&!e.disabled&&e.getAttribute('aria-disabled')!=='true';
+        return {i,tag:e.tagName.toLowerCase(),near,take,release,exclude,visible,image:!!imgs,form:!!form,method:form?(form.getAttribute('method')||'get').toUpperCase():'LINK',action,handler:e.hasAttribute('onclick'),href:e.getAttribute('href')||''};
+      });
+    }""")
+def own_state(page):
+    text = " ".join(page.locator("body").inner_text(timeout=8000).lower().split())
+    phrases = ("you have taken this request","you took this request","you have reserved","reserved by you","you are solving","you are currently solving","you have this request","request is reserved by you","taken by you","you have 30 minutes","you have taken the request")
+    return any(x in text for x in phrases)
+def release_controls(rows):
+    return [r for r in rows if r["release"] and r["visible"] and not r["exclude"]]
+def state_snapshot(page):
+    text=" ".join(page.locator("body").inner_text(timeout=5000).lower().split())
+    # The earlier audit observed "you ... solving this request until".
+    patterns=(
+        r"\byou(?:\s|['’])[^.!?]{0,85}\bsolving this request until\b",
+        r"\b(?:you have taken (?:this|the) request|you have reserved|reserved by you|taken by you|you are currently solving)\b",
+    )
+    matches=[m.group(0) for pattern in patterns for m in re.finditer(pattern,text)]
+    words=set("you your ve re are have been assigned responsible tasked in charge of for now currently solving this request until time must need supposed to can reserved taken took the a an if want give up release cancel return it will be engaged busy allowed selected".split())
+    safe=[" ".join(t if t in words else "…" for t in re.findall(r"[a-z]+",m)) for m in matches]
+    return bool(matches),safe[:4]
+
+def select_take(rows, url, same_origin):
+    """Return one positively identified control, or None; never infer an action URL."""
+    valid = [r for r in rows if r["near"] and r["visible"] and r["take"]
+             and not r["release"] and not r["exclude"] and r["tag"] == "a"
+             and r["image"] and r["href"]]
+    if len(valid) != 1:
+        return None
+    row = valid[0]
+    dest = urljoin(url, row["href"])
+    if not same_origin(dest) or dest == url or row["handler"]:
+        return None
+    return row, dest
+
+
+def reserve_request(page, target, same_origin, permit, before_attempt):
+    """Perform at most one browser click, then independently verify the same detail.
+
+    Caller must verify eligibility and hold the persistent one-reservation slot.
+    permit sets/clears the network allowlist. before_attempt must durably record
+    the pending operation before the click. No retries on uncertain outcomes.
+    """
+    if page.url != target or not same_origin(target):
+        return "detail_unavailable"
+    if own_state(page) or state_snapshot(page)[0] or release_controls(controls(page)):
+        return "already_owned"
+    selected = select_take(controls(page), page.url, same_origin)
+    if selected is None:
+        return "not_available"
+    row, dest = selected
+    if not before_attempt():
+        return "busy"
+    started = time.monotonic()
+    action_status = []
+    def on_response(response):
+        if response.url == dest:
+            action_status.append((response.request.method, response.status))
+    page.on("response", on_response)
+    def dialog_handler(dialog):
+        if dialog.type == "confirm" and re.search(r"\b(take|reserve|reservation)\b", dialog.message.lower()):
+            dialog.accept()
+        else:
+            dialog.dismiss()
+    page.on("dialog", dialog_handler)
+    try:
+        try:
+            permit(dest)
+            page.locator(LOCATOR).nth(row["i"]).click(timeout=5000, no_wait_after=True)
+            page.wait_for_timeout(900)
+        except Exception:
+            pass  # The server may have accepted the action even if the click timed out.
+        finally:
+            permit(None)
+        print("Reservation click elapsed ms:", round((time.monotonic()-started)*1000), flush=True)
+        print("Action responses:", action_status, flush=True)
+        verify = page.context.new_page()
+        try:
+            response = verify.goto(target, wait_until="domcontentloaded", timeout=12000)
+            if (response and response.status == 200 and verify.url == target
+                and not verify.locator("input[type=password]").count()
+                and (state_snapshot(verify)[0] or own_state(verify))):
+                return "confirmed"
+            return "uncertain"
+        finally:
+            verify.close()
+    except Exception:
+        return "uncertain"
+    finally:
+        permit(None)

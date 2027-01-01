@@ -1,0 +1,133 @@
+import hashlib
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock, patch
+from types import SimpleNamespace
+from scinet_bot import State, Monitor, event_doi, verified_paper, main
+from scinet_recovery import event_kind
+from scinet_browser_reservation import select_take, reserve_request
+
+DOI = "10.1234/example"
+URL = "https://sci-net.xyz/paper/10.1234/example"
+DEST = "https://sci-net.xyz/take/fixture"
+def origin(url):
+    return url.startswith("https://sci-net.xyz/")
+def row(**overrides):
+    v = dict(i=0, near=True, visible=True, take=True, release=False, exclude=False,
+             tag="a", image=True, href=DEST, handler=False)
+    return dict(v, **overrides)
+
+class ParserTests(unittest.TestCase):
+    def test_explicit_events(self):
+        for payload, expected in [
+            ({"event":"request_created","request":{"doi":DOI}}, "new_candidate"),
+            ({"request":{"event":"created","request":{"doi":DOI,"status":"new"}}}, "new_candidate"),
+            ({"request":{"doi":DOI,"status":"new"}}, "unknown"),
+            ({"request":{"doi":DOI}}, "unknown"),
+            ({"event":"created","request":{"doi":DOI,"status":"released"}}, "unknown"),
+            ({"event":"released","request":{"doi":DOI}}, "released_candidate"),
+            ({"type":"request_reserved","request":{"doi":DOI}}, "reserved_candidate"),
+        ]:
+            with self.subTest(payload=payload):
+                self.assertEqual(event_kind(json.dumps(payload)), expected)
+    def test_nested_doi(self):
+        self.assertEqual(event_doi(json.dumps({"request":{"request":{"doi":DOI}}})), DOI)
+        self.assertIsNone(event_doi('{"ping":true}'))
+        self.assertIsNone(event_doi("x"*1000001))
+        self.assertIsNone(event_doi('{"request":{"doi":"10.1234/x y"}}'))
+
+class StateTests(unittest.TestCase):
+    def test_dedup_and_pending_survives_restart(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp)/"state.sqlite"
+            now = [0]
+            s = State(path, clock=lambda:now[0])
+            self.assertTrue(s.add(DOI, "New candidate"))
+            self.assertFalse(s.add(DOI, "Existing"))
+            self.assertTrue(s.begin(DOI))
+            s.close()
+            now[0] = 9999
+            s = State(path, clock=lambda:now[0])
+            self.assertFalse(s.begin("10.1234/next"))
+            s.reconcile()
+            self.assertTrue(s.begin("10.1234/next"))
+            s.finish("10.1234/next", "confirmed")
+            self.assertFalse(s.begin(DOI))
+            now[0] += 1800
+            self.assertTrue(s.begin(DOI))
+            s.close()
+    def test_manifest_file_integrity(self):
+        with TemporaryDirectory() as temp:
+            base = Path(temp)
+            pdf = base/"sample.pdf"
+            pdf.write_bytes(b"%PDF-1.4\nsynthetic")
+            item = {"path":pdf.name, "sha256":hashlib.sha256(pdf.read_bytes()).hexdigest(),
+                    "reviewed":True, "permission":"synthetic fixture"}
+            self.assertTrue(verified_paper(DOI,{DOI:item},base))
+            self.assertFalse(verified_paper(DOI,{DOI:dict(item,permission="")},base))
+            self.assertFalse(verified_paper(DOI,{DOI:dict(item,reviewed=False)},base))
+            pdf.write_bytes(b"%PDF-1.4\nchanged")
+            self.assertFalse(verified_paper(DOI,{DOI:item},base))
+    def test_monitor_readonly_and_dedup(self):
+        with TemporaryDirectory() as temp:
+            s = State(Path(temp)/"state.sqlite")
+            frame = json.dumps({"event":"created","request":{"doi":DOI}})
+            m = Monitor(SimpleNamespace(reserve_once=False,doi=None),s,{DOI:{}})
+            m.initialized = True
+            m.receive(frame)
+            self.assertEqual(m.queue,[])
+            self.assertFalse(s.add(DOI,"Duplicate"))
+            s.close()
+    def test_only_explicit_creation_queued(self):
+        with TemporaryDirectory() as temp:
+            s = State(Path(temp)/"state.sqlite")
+            m = Monitor(SimpleNamespace(reserve_once=True,doi=None),s,{DOI:{}})
+            m.initialized = True
+            frame = json.dumps({"event":"created","request":{"doi":DOI}})
+            m.receive(frame); m.receive(frame)
+            self.assertEqual([x[0] for x in m.queue],[DOI])
+            m.receive(json.dumps({"request":{"doi":"10.1234/other","status":"new"}}))
+            self.assertEqual(len(m.queue),1)
+            s.close()
+    def test_cli_requires_explicit_manifest(self):
+        with self.assertRaises(SystemExit) as ex:
+            main(["--reserve-once"])
+        self.assertEqual(ex.exception.code,2)
+
+class BrowserAdapterTests(unittest.TestCase):
+    def test_select_unambiguous(self):
+        self.assertEqual(select_take([row()], URL, origin)[1], DEST)
+        for rows in ([row(),row(i=1)], [row(visible=False)], [row(release=True)],
+                     [row(href="https://elsewhere.test/take")], [row(handler=True)]):
+            self.assertIsNone(select_take(rows, URL, origin))
+    def run_adapter(self, owned, grant=True, crash=False):
+        page, verify = Mock(), Mock()
+        page.url = verify.url = URL
+        page.context.new_page.return_value = verify
+        verify.goto.return_value.status = 200
+        verify.locator.return_value.count.return_value = 0
+        click = page.locator.return_value.nth.return_value.click
+        if crash:
+            click.side_effect = TimeoutError
+        permit, begin = Mock(), Mock(return_value=grant)
+        with patch("scinet_browser_reservation.controls",return_value=[row()]), \
+             patch("scinet_browser_reservation.own_state",return_value=False), \
+             patch("scinet_browser_reservation.state_snapshot",side_effect=[(False,[]),(owned,[])]):
+            result = reserve_request(page, URL, origin, permit, begin)
+        return result,click,permit,begin
+    def test_confirmed(self):
+        result,click,permit,begin = self.run_adapter(True)
+        self.assertEqual(result,"confirmed")
+        click.assert_called_once()
+        begin.assert_called_once()
+        self.assertEqual(permit.call_args_list[-1].args,(None,))
+    def test_uncertain_timeout_no_retry(self):
+        result,click,_,_ = self.run_adapter(False,crash=True)
+        self.assertEqual(result,"uncertain")
+        click.assert_called_once()
+    def test_busy_no_click(self):
+        result,click,_,_ = self.run_adapter(False,grant=False)
+        self.assertEqual(result,"busy")
+        click.assert_not_called()

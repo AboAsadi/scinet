@@ -41,14 +41,14 @@ class EventTests(unittest.TestCase):
 
 class ReservationPolicyTests(unittest.TestCase):
     def test_policy(self):
-        self.assertTrue(eligible(Candidate("a","10.1234/example","cc-by-4.0",True)))
-        for license_id,verified in (("unknown",True),("cc-by-4.0",False),("all-rights-reserved",True)):
-            self.assertFalse(eligible(Candidate("a","10.1234/example",license_id,verified)))
+        self.assertTrue(eligible(Candidate("a","10.1234/example")))
+        self.assertFalse(eligible(Candidate("","10.1234/example")))
+        self.assertFalse(eligible(Candidate("a","not-a-doi")))
     def test_dry_run(self):
         now=[0]
         r=DryRunReservation(clock=lambda:now[0])
-        a=Candidate("a","10.1234/a","cc0-1.0",True)
-        b=Candidate("b","10.1234/b","cc0-1.0",True)
+        a=Candidate("a","10.1234/a")
+        b=Candidate("b","10.1234/b")
         self.assertTrue(r.reserve(a))
         self.assertFalse(r.reserve(b))
         now[0]=1800

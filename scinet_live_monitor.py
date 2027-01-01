@@ -176,7 +176,7 @@ def observe(jar, final_url):
         browser.close()
     store.close()
     temp.cleanup()
-def main():
+def main(observer=None):
     user = os.environ.get("SCINET_USERNAME","")
     password = os.environ.get("SCINET_PASSWORD","")
     print("Username configured:", bool(user))
@@ -215,6 +215,8 @@ def main():
         return 3
     if page.logout and not login_forms(page):
         print("AUTH: confirmed by logout link")
+        if observer is not None:
+            return observer(jar, final_url)
         observe(jar,final_url)
         print("No article buttons clicked or article HTTP writes permitted.")
         return 0

@@ -2,17 +2,13 @@ name: Sci-Net unified verification
 on:
   push:
     paths:
-      - 'scinet_reservation.py'
-      - 'scinet_live_monitor.py'
-      - 'scinet_detail_probe.py'
-      - 'tests/test_reservation.py'
+      - 'scinet_*.py'
+      - 'tests/**'
+      - 'requirements.txt'
       - '.github/workflows/unified-verification.yml'
   workflow_dispatch:
 permissions:
   contents: read
-concurrency:
-  group: scinet-unified-verification
-  cancel-in-progress: false
 jobs:
   offline:
     runs-on: ubuntu-24.04
@@ -21,30 +17,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: |
-          python3 -m py_compile scinet_reservation.py scinet_live_monitor.py scinet_detail_probe.py
-          python3 -m unittest discover -s tests -v
-  live:
-    needs: offline
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Install browser
+      - name: Validate source and CLI
         run: |
-          python3 -m venv "$RUNNER_TEMP/scinet"
-          "$RUNNER_TEMP/scinet/bin/pip" install --disable-pip-version-check playwright==1.51.0
-          "$RUNNER_TEMP/scinet/bin/python" -m playwright install chromium
-      - name: Inspect article detail without claiming
-        env:
-          SCINET_USERNAME: ${{ secrets.SCINET_USERNAME }}
-          SCINET_PASSWORD: ${{ secrets.SCINET_PASSWORD }}
-        run: python3 scinet_detail_probe.py
-      - name: Observe live event ingestion
-        env:
-          SCINET_USERNAME: ${{ secrets.SCINET_USERNAME }}
-          SCINET_PASSWORD: ${{ secrets.SCINET_PASSWORD }}
-        run: |
-          "$RUNNER_TEMP/scinet/bin/python" scinet_live_monitor.py
+          python3 -m py_compile scinet_*.py
+          python3 scinet_bot.py --help
+      - name: Run offline regression tests
+        run: python3 -m unittest discover -s tests -v

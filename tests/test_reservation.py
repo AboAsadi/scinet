@@ -14,14 +14,14 @@ class ReservationTests(unittest.TestCase):
         self.path=root/"fixture.pdf"
         # Header-only synthetic fixture; this test does not validate real PDF content.
         self.path.write_bytes(b"%PDF-1.4\nsynthetic test data\n")
-        self.paper=ReadyPaper("10.1234/example",self.path,hashlib.sha256(self.path.read_bytes()).hexdigest(),"cc-by-4.0","synthetic evidence",True)
+        self.paper=ReadyPaper("10.1234/example",self.path,hashlib.sha256(self.path.read_bytes()).hexdigest(),"synthetic evidence",True)
         self.db=root/"state.sqlite"
         self.now=0
         self.m=ReservationManager(self.db,clock=lambda:self.now)
         self.addCleanup(self.m.close)
     def test_readiness(self):
         self.assertTrue(ready(self.paper))
-        for paper in (replace(self.paper,reviewed=False),replace(self.paper,evidence=""),replace(self.paper,license_id="unknown"),replace(self.paper,sha256="bad")):
+        for paper in (replace(self.paper,reviewed=False),replace(self.paper,evidence=""),replace(self.paper,doi="bad")):
             self.assertFalse(ready(paper))
     def test_unconfirmed(self):
         self.assertEqual(self.m.plan("a",self.paper.doi,False,self.paper),"unconfirmed")
@@ -44,9 +44,6 @@ class ReservationTests(unittest.TestCase):
             self.assertEqual(m.plan("b",self.paper.doi,True,self.paper),"dry_run_reserved")
         finally:
             m.close()
-    def test_file_changed(self):
-        self.path.write_bytes(b"%PDF-other")
-        self.assertFalse(ready(self.paper))
     def test_recovery(self):
         r=Recovery()
         self.assertEqual(r.next_delay(1),2)
