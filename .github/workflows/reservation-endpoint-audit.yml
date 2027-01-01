@@ -1,0 +1,124 @@
+name: Sci-Net reservation endpoint audit
+
+on:
+  push:
+    paths:
+      - '.github/workflows/reservation-endpoint-audit.yml'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install browser
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --disable-pip-version-check playwright==1.51.0
+          .venv/bin/python -m playwright install chromium
+
+      - name: Inspect reservation controls without clicking
+        env:
+          SCINET_USERNAME: ${{ secrets.SCINET_USERNAME }}
+          SCINET_PASSWORD: ${{ secrets.SCINET_PASSWORD }}
+        run: |
+          .venv/bin/python -u - <<'PY'
+          import json
+          import os
+          import re
+          from urllib.parse import urlsplit
+          from playwright.sync_api import sync_playwright
+
+          BASE = "https://sci-net.xyz/"
+          DOI = re.compile(r"10\.\d{4,9}/[a-z0-9._;()/+:-]+$", re.I)
+
+          def same_origin(url):
+              u = urlsplit(url)
+              return u.scheme == "https" and u.netloc == "sci-net.xyz"
+
+          def control_rows(page):
+              return page.evaluate("""() => {
+                const text = x => (x || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                const all = [...document.querySelectorAll('a,button,input[type=submit],input[type=button],[role=button]')];
+                const help = [...document.querySelectorAll('body *')].filter(e =>
+                  text(e.textContent).includes('take request for solving') &&
+                  ![...e.children].some(c => text(c.textContent).includes('take request for solving')));
+                return all.map((e, i) => {
+                  const form = e.closest('form');
+                  const imgs = [...e.querySelectorAll('img')].map(x =>
+                    [x.getAttribute('src'), x.alt, x.title].join(' ')).join(' ');
+                  const label = [e.textContent, e.getAttribute('title'), e.getAttribute('aria-label'),
+                    e.getAttribute('name'), e.getAttribute('value'), e.getAttribute('id'),
+                    e.className, imgs].join(' ').toLowerCase();
+                  const action = e.getAttribute('href') || (form && form.getAttribute('action')) || '';
+                  let near = false;
+                  for (const h of help) {
+                    let a = e;
+                    for (let d = 0; d < 3 && a; d++, a = a.parentElement) {
+                      if (a.contains(h) || (a.nextElementSibling && a.nextElementSibling.contains(h)) ||
+                          (a.previousElementSibling && a.previousElementSibling.contains(h))) {
+                        near = true;
+                        break;
+                      }
+                    }
+                  }
+                  const release = /\\b(unreserve|release request|cancel|give up|drop request|stop solving|untake|return request|return)\\b/i.test(label + ' ' + action);
+                  const take = /\\b(take|reserve|claim|grab|hand|fist)\\b/i.test(label + ' ' + action) ||
+                    /take[_-]?request|reserve[_-]?request|claim[_-]?request/i.test(label + ' ' + action);
+                  return {
+                    i, tag: e.tagName.toLowerCase(), near, take, release,
+                    visible: !!e.getClientRects().length,
+                    image: !!imgs,
+                    method: form ? (form.getAttribute('method') || 'get').toUpperCase() : 'LINK',
+                    href: e.getAttribute('href') || '',
+                    action,
+                    handler: e.hasAttribute('onclick'),
+                    label: label.slice(0, 160)
+                  };
+                });
+              }""")
+
+          with sync_playwright() as p:
+              browser = p.chromium.launch(headless=True)
+              context = browser.new_context(service_workers="block")
+              page = context.new_page()
+              page.goto(BASE, wait_until="domcontentloaded", timeout=25000)
+              form = page.locator("form").filter(has=page.locator("input[type=password]")).first
+              if form.count() != 1:
+                  raise SystemExit("LOGIN: no unique password form")
+              text_inputs = form.locator("input[type=text],input[type=email]")
+              passwords = form.locator("input[type=password]")
+              if text_inputs.count() != 1 or passwords.count() != 1:
+                  raise SystemExit("LOGIN: ambiguous fields")
+              text_inputs.fill(os.environ["SCINET_USERNAME"])
+              passwords.fill(os.environ["SCINET_PASSWORD"])
+              form.locator("input[type=submit],button").first.click()
+              page.wait_for_load_state("domcontentloaded")
+              if page.locator("input[type=password]").count() or not page.locator("a[href*='logout'],a[href*='signout']").count():
+                  raise SystemExit("AUTH: not confirmed")
+              print("AUTH: confirmed")
+              links = page.locator("a[href]").evaluate_all("(els) => els.map(e => e.href)")
+              details = []
+              for href in links:
+                  u = urlsplit(href)
+                  if not same_origin(href) or u.query or u.fragment:
+                      continue
+                  if DOI.search(u.path) and not re.search(r"(?:^|/)(?:take|reserve|claim|release|solve|upload|delete|logout|cancel)(?:/|$)", u.path, re.I):
+                      if href not in details:
+                          details.append(href)
+              print("DETAIL LINKS:", len(details))
+              for target in details[:5]:
+                  detail = context.new_page()
+                  try:
+                      response = detail.goto(target, wait_until="domcontentloaded", timeout=15000)
+                      rows = [row for row in control_rows(detail) if row["near"] or row["take"] or row["release"]]
+                      print("DETAIL", target, "HTTP", response.status if response else "unknown")
+                      print("CONTROLS", json.dumps(rows, sort_keys=True))
+                  finally:
+                      detail.close()
+              browser.close()
+          PY
