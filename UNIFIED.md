@@ -31,7 +31,7 @@ The default duration is 350 minutes. The monitor exits if the session cannot be 
 
 ## One-shot live reservation
 
-A real reservation is explicitly opt-in. Before making a claim, prepare a local, reviewed PDF that you are authorized to redistribute. Store its DOI, path relative to the manifest, SHA-256, review status and verified redistribution permission in an untracked JSON file, e.g.:
+A real reservation is explicitly opt-in. The PDF manifest is optional. When it is absent, the bot reserves the request first and records confirmed_needs_upload; you can then upload the article manually. If a manifest is present, its reviewed file and redistribution permission are checked after a successful reservation and never block the reservation itself. Use only a file you are authorized to redistribute.
 
 ```json
 {
@@ -44,7 +44,7 @@ A real reservation is explicitly opt-in. Before making a claim, prepare a local,
 }
 ```
 
-To select an exact known DOI from the visible list, use `--reserve-once --manifest manifest.local.json --doi DOI`. Without `--doi`, live mode waits for an explicit new-creation event matched to a prepared DOI. At most one actual attempt is permitted per execution. The local SQLite slot is recorded before the click and an uncertain result blocks future attempts, including on restart. After independently confirming the account has no active reservation, `--reconcile-released` clears the local slot; it does not change anything on Sci-Net. Do not run multiple instances against the same account.
+To select an exact known DOI from the visible list, use --reserve-once --doi DOI. To test one current request without waiting for a new event, use --reserve-once --first-existing. Without either selector, live mode waits for an explicit creation event. At most one actual attempt is permitted per execution. The local SQLite slot is recorded before the click and an uncertain result blocks future attempts, including on restart. After independently confirming the account has no active reservation, `--reconcile-released` clears the local slot; it does not change anything on Sci-Net. Do not run multiple instances against the same account.
 
 The readiness check verifies a PDF signature, SHA-256 and locally reviewed evidence. It does not independently establish a file's contents, completeness or license.
 

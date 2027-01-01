@@ -91,10 +91,56 @@ class StateTests(unittest.TestCase):
             m.receive(json.dumps({"request":{"doi":"10.1234/other","status":"new"}}))
             self.assertEqual(len(m.queue),1)
             s.close()
-    def test_cli_requires_explicit_manifest(self):
+    def test_cli_allows_reservation_without_manifest(self):
+        with TemporaryDirectory() as temp, patch("scinet_live_monitor.main", return_value=0):
+            self.assertEqual(
+                main(["--reserve-once", "--doi", DOI, "--duration", "1",
+                      "--state-dir", str(Path(temp) / "state")]),
+                0,
+            )
+
+    def test_cli_allows_first_existing_without_manifest(self):
+        with TemporaryDirectory() as temp, patch("scinet_live_monitor.main", return_value=0):
+            self.assertEqual(
+                main(["--reserve-once", "--first-existing", "--duration", "1",
+                      "--state-dir", str(Path(temp) / "state")]),
+                0,
+            )
+
+    def test_cli_rejects_conflicting_selection_modes(self):
         with self.assertRaises(SystemExit) as ex:
-            main(["--reserve-once"])
-        self.assertEqual(ex.exception.code,2)
+            main(["--reserve-once", "--first-existing", "--doi", DOI])
+        self.assertEqual(ex.exception.code, 2)
+
+    def test_explicit_creation_queues_without_manifest(self):
+        with TemporaryDirectory() as temp:
+            s = State(Path(temp) / "state.sqlite")
+            m = Monitor(SimpleNamespace(reserve_once=True, doi=None), s, {})
+            m.initialized = True
+            m.receive(json.dumps({"event":"request_created","request":{"doi":DOI}}))
+            self.assertEqual([x[0] for x in m.queue], [DOI])
+            s.close()
+
+    def test_confirmed_without_manifest_is_marked_needs_upload(self):
+        with TemporaryDirectory() as temp:
+            s = State(Path(temp) / "state.sqlite")
+            args = SimpleNamespace(reserve_once=True, doi=DOI, manifest=None)
+            m = Monitor(args, s, {})
+            ctx, page = Mock(), Mock()
+            page.url = URL
+            page.goto.return_value.status = 200
+            page.locator.return_value.count.return_value = 0
+            ctx.new_page.return_value = page
+            def reserve_stub(*call_args):
+                self.assertTrue(call_args[-1]())
+                return "confirmed"
+            with patch("scinet_bot.current_index", return_value={DOI: {URL}}), \
+                 patch("scinet_bot.resolve", return_value=(URL, "unique")), \
+                 patch("scinet_browser_reservation.reserve_request", side_effect=reserve_stub):
+                m.trial(ctx, URL, page, DOI, 0)
+            row = s.db.execute("SELECT status FROM active_claim WHERE slot=1").fetchone()
+            self.assertEqual(row[0], "confirmed_needs_upload")
+            s.close()
 
 class BrowserAdapterTests(unittest.TestCase):
     def test_select_unambiguous(self):

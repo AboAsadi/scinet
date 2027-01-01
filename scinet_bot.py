@@ -1,7 +1,8 @@
 """Consolidated Sci-Net monitor and one-shot reservation adapter.
 
 Default mode is observation only. Live reservations require an explicit one-shot
-flag and a locally reviewed, redistributable PDF. No uploads or automatic git pushes.
+flag. A PDF manifest is optional: the bot can reserve first and leave the upload
+to the account owner. No uploads or automatic git pushes.
 """
 import argparse
 import hashlib
@@ -166,7 +167,7 @@ class Monitor:
         if self.state.add(doi, label):
             print("OBSERVED DOI:", doi, label, flush=True)
             if (self.args.reserve_once and not self.args.doi and not self.attempted
-                and kind == "new_candidate" and doi in self.manifest and len(self.queue) < 100):
+                and kind == "new_candidate" and len(self.queue) < 100):
                 self.queue.append((doi, time.monotonic()))
 
     def permit(self, url):
@@ -177,10 +178,14 @@ class Monitor:
         import scinet_live_monitor as live
         if self.attempted or not self.args.reserve_once:
             return
-        if not verified_paper(doi, self.manifest, self.args.manifest.parent):
-            self.state.record(doi, "not_ready")
-            self.outcome = "not_ready"
-            return
+        # A paper file is optional at reservation time. If a reviewed manifest is
+        # present, it is checked after the reservation succeeds; it never blocks
+        # the user's chance to claim the request.
+        paper_ready = bool(
+            self.args.manifest
+            and self.manifest
+            and verified_paper(doi, self.manifest, self.args.manifest.parent)
+        )
         page = ctx.new_page()
         page.set_default_timeout(5000)
         page.set_default_navigation_timeout(12000)
@@ -210,8 +215,10 @@ class Monitor:
 
             print("DETAIL resolved elapsed ms:", round((time.monotonic()-received_at)*1000), flush=True)
             result = reserve_request(page, target, live.same_origin, self.permit, begin)
+            if result == "confirmed" and not paper_ready:
+                result = "confirmed_needs_upload"
             self.outcome = result
-            if result in ("confirmed", "uncertain"):
+            if result in ("confirmed", "confirmed_needs_upload", "uncertain"):
                 self.state.finish(doi, result)
             else:
                 self.state.record(doi, result)
@@ -293,7 +300,13 @@ class Monitor:
                             print("BASELINE DOI count:", len(baseline), flush=True)
                             if self.args.doi:
                                 self.trial(ctx, url, page, self.args.doi, time.monotonic())
-                                return 0 if self.outcome == "confirmed" else 3
+                                return 0 if self.outcome in ("confirmed", "confirmed_needs_upload") else 3
+                            if self.args.first_existing:
+                                for doi in sorted(baseline):
+                                    self.trial(ctx, url, page, doi, time.monotonic())
+                                    if self.attempted:
+                                        return 0 if self.outcome in ("confirmed", "confirmed_needs_upload") else 3
+                                return 3
                         connected = time.monotonic()
                         while not self.stopped and time.monotonic() < deadline:
                             page.wait_for_timeout(250)
@@ -301,7 +314,7 @@ class Monitor:
                                 doi, ts = self.queue.pop(0)
                                 self.trial(ctx, url, page, doi, ts)
                             if self.attempted:
-                                return 0 if self.outcome == "confirmed" else 3
+                                return 0 if self.outcome in ("confirmed", "confirmed_needs_upload") else 3
                             if not active and time.monotonic()-connected > 30:
                                 break
                             if active and time.monotonic()-connected > 60:
@@ -330,17 +343,21 @@ def main(argv=None):
     parser.add_argument("--duration", type=int, default=350*60, help="maximum observation seconds")
     parser.add_argument("--state-dir", type=Path, default=Path("state"))
     parser.add_argument("--history", type=Path, default=Path("requests.md"))
-    parser.add_argument("--reserve-once", action="store_true", help="enable one eligible real reservation")
+    parser.add_argument("--reserve-once", action="store_true", help="enable one real reservation; paper may be uploaded afterward")
     parser.add_argument("--manifest", type=Path, help="local DOI-keyed reviewed PDF manifest")
     parser.add_argument("--doi", type=parse_doi_arg, help="test an exact existing DOI instead of waiting")
+    parser.add_argument("--first-existing", action="store_true",
+                        help="try the first available existing request once")
     parser.add_argument("--reconcile-released", action="store_true", help="clear local slot only after checking account has no active reservation")
     args = parser.parse_args(argv)
     if args.duration < 1:
         parser.error("--duration must be positive")
-    if args.reserve_once and not args.manifest:
-        parser.error("--reserve-once requires --manifest")
     if args.doi is not None and not args.reserve_once:
         parser.error("--doi requires --reserve-once")
+    if args.first_existing and not args.reserve_once:
+        parser.error("--first-existing requires --reserve-once")
+    if args.doi is not None and args.first_existing:
+        parser.error("--doi and --first-existing are mutually exclusive")
     args.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     state = State(args.state_dir / "scinet.sqlite")
     try:

@@ -1,0 +1,40 @@
+name: Sci-Net reserve first existing request
+
+on:
+  push:
+    paths:
+      - '.github/workflows/reserve-first-existing.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scinet-reserve-first-once
+  cancel-in-progress: false
+
+jobs:
+  reserve:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install browser
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --disable-pip-version-check -r requirements.txt
+          .venv/bin/python -m playwright install chromium
+
+      - name: Reserve one existing request before upload
+        env:
+          SCINET_USERNAME: ${{ secrets.SCINET_USERNAME }}
+          SCINET_PASSWORD: ${{ secrets.SCINET_PASSWORD }}
+        run: |
+          .venv/bin/python -u scinet_bot.py \
+            --reserve-once \
+            --first-existing \
+            --duration 120 \
+            --state-dir "$RUNNER_TEMP/scinet-state"
