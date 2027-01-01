@@ -42,13 +42,90 @@ jobs:
 
       - name: Commit reservation list
         if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           if git diff --quiet -- reservation-list.json; then
             echo "Reservation list unchanged"
             exit 0
           fi
-          git config user.name "scinet-reservation-bot"
-          git config user.email "146850035+AboAsadi@users.noreply.github.com"
-          git add reservation-list.json
-          git commit -m "Update Sci-Net reservation list [skip ci]"
-          git push
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import time
+          from urllib.error import HTTPError
+          from urllib.parse import quote
+          from urllib.request import Request, urlopen
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          branch = os.environ.get("GITHUB_REF_NAME", "main")
+          token = os.environ["GH_TOKEN"]
+          path = "reservation-list.json"
+          api = f"https://api.github.com/repos/{repo}/contents/{quote(path, safe='/')}"
+
+          def read_local():
+              with open(path, encoding="utf-8") as handle:
+                  value = json.load(handle)
+              if isinstance(value, list):
+                  value = {"version": 1, "reservations": value}
+              return value
+
+          def request(method, url, payload=None):
+              body = None if payload is None else json.dumps(payload).encode()
+              headers = {
+                  "Accept": "application/vnd.github+json",
+                  "Authorization": f"Bearer {token}",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              }
+              if body is not None:
+                  headers["Content-Type"] = "application/json"
+              req = Request(url, data=body, headers=headers, method=method)
+              with urlopen(req, timeout=20) as response:
+                  return response.status, json.load(response)
+
+          def fetch_remote():
+              status, value = request("GET", f"{api}?ref={quote(branch)}")
+              encoded = "".join(value.get("content", "").split())
+              raw = base64.b64decode(encoded).decode("utf-8")
+              document = json.loads(raw)
+              if isinstance(document, list):
+                  document = {"version": 1, "reservations": document}
+              return value["sha"], document
+
+          def merge(remote, local):
+              items = {}
+              for document in (remote, local):
+                  for item in document.get("reservations", []):
+                      if not isinstance(item, dict) or not item.get("doi"):
+                          continue
+                      key = (item.get("doi"), item.get("status"), item.get("observed"))
+                      items[key] = item
+              reservations = sorted(items.values(), key=lambda x: (
+                  x.get("observed", 0), x.get("doi", ""), x.get("status", "")
+              ))
+              return {"version": 1, "reservations": reservations}
+
+          local = read_local()
+          for attempt in range(1, 6):
+              try:
+                  sha, remote = fetch_remote()
+                  merged = merge(remote, local)
+                  content = json.dumps(merged, indent=2, sort_keys=True) + "\n"
+                  payload = {
+                      "message": "Update Sci-Net reservation list [skip ci]",
+                      "content": base64.b64encode(content.encode()).decode(),
+                      "sha": sha,
+                      "branch": branch,
+                  }
+                  _, result = request("PUT", api, payload)
+                  print("RESERVATION LIST COMMIT:", result.get("commit", {}).get("sha", "unknown"))
+                  break
+              except HTTPError as exc:
+                  if exc.code not in (409, 422) or attempt == 5:
+                      raise
+                  print("Reservation list changed concurrently; retry", attempt, flush=True)
+                  time.sleep(attempt)
+          else:
+              raise RuntimeError("reservation list update did not complete")
+          PY

@@ -1,11 +1,17 @@
 {
+  "version": 1,
   "reservations": [
     {
       "detail_url": "https://sci-net.xyz/10.1055/s-0040-1710113",
       "doi": "10.1055/s-0040-1710113",
       "observed": 1798823595.9105382,
       "status": "confirmed_needs_upload"
+    },
+    {
+      "detail_url": "https://sci-net.xyz/10.1055/s-0045-1807989",
+      "doi": "10.1055/s-0045-1807989",
+      "observed": 1798823841.562429,
+      "status": "confirmed_needs_upload"
     }
-  ],
-  "version": 1
+  ]
 }
