@@ -6,6 +6,12 @@ from urllib.parse import urljoin
 LOCATOR = "a,button,input[type=submit],input[type=button],[role=button]"
 CLICK_SETTLE_MS = 120
 VERIFY_RETRY_DELAYS_MS = (0, 120, 250, 500)
+OWN_STATE_PHRASES = (
+    "you have taken this request", "you took this request", "you have reserved",
+    "reserved by you", "you are solving", "you are currently solving",
+    "you have this request", "request is reserved by you", "taken by you",
+    "you have 30 minutes", "you have taken the request",
+)
 
 def controls(page):
     return page.evaluate("""() => {
@@ -32,9 +38,19 @@ def controls(page):
       });
     }""")
 def own_state(page):
-    text = " ".join(page.locator("body").inner_text(timeout=8000).lower().split())
-    phrases = ("you have taken this request","you took this request","you have reserved","reserved by you","you are solving","you are currently solving","you have this request","request is reserved by you","taken by you","you have 30 minutes","you have taken the request")
-    return any(x in text for x in phrases)
+    return own_state_text(page.locator("body").inner_text(timeout=8000))
+
+def own_state_text(value):
+    text = " ".join(str(value or "").lower().split())
+    return (any(x in text for x in OWN_STATE_PHRASES)
+            or bool(re.search(r"\byou(?:\s|['’])[^.!?]{0,85}\bsolving this request until\b", text)))
+
+def has_take_markup(value):
+    """Detect the server-rendered take link without constructing an action."""
+    return bool(re.search(
+        r"<a\b[^>]*\bhref\s*=\s*['\"][^'\"]*/take(?:/|['\"])",
+        str(value or ""), re.I
+    ))
 def release_controls(rows):
     return [r for r in rows if r["release"] and r["visible"] and not r["exclude"]]
 
@@ -136,7 +152,7 @@ def reserve_request(page, target, same_origin, permit, before_attempt):
 
 
 def reserve_direct(page, action_url, verify_url, same_origin, permit, before_attempt,
-                   referer=None):
+                   referer=None, metadata=None):
     """Send the observed /take/<DOI> GET before opening the detail page.
 
     The endpoint pattern is grounded in live, read-only control inspection. The
@@ -151,6 +167,7 @@ def reserve_direct(page, action_url, verify_url, same_origin, permit, before_att
         return "busy"
     started = time.monotonic()
     action_status = []
+    redirect_target = None
     try:
         try:
             permit(action_url)
@@ -162,16 +179,42 @@ def reserve_direct(page, action_url, verify_url, same_origin, permit, before_att
             if referer:
                 options["headers"] = {"Referer": referer}
             response = page.context.request.get(action_url, **options)
-            action_status.append(("GET", response.status))
+            headers = getattr(response, "headers", {}) or {}
+            location = headers.get("location") if isinstance(headers, dict) else None
+            if location:
+                redirect_target = urljoin(action_url, location)
+            action_status.append(("GET", response.status, location or ""))
         except Exception:
             pass  # The server may have accepted the GET before the client timed out.
         finally:
             permit(None)
         print("Direct reservation elapsed ms:", round((time.monotonic()-started)*1000), flush=True)
         print("Direct action responses:", action_status, flush=True)
-        verify_target = verify_url or page.url
-        if not same_origin(verify_target):
-            return "detail_unavailable"
+        verify_target = verify_url or redirect_target
+        if not verify_target or not same_origin(verify_target):
+            return "uncertain"
+        if metadata is not None:
+            metadata["verify_url"] = verify_target
+
+        # Fast path: fetch the post-action HTML through the authenticated
+        # context and inspect its server-rendered state. This avoids opening a
+        # browser page for the common confirmed/non-available outcomes.
+        try:
+            verify_response = page.context.request.get(
+                verify_target, timeout=12000, max_redirects=5,
+                headers={"Referer": referer or action_url},
+            )
+            if verify_response.status == 200 and verify_response.url == verify_target:
+                body = verify_response.text()
+                if re.search(r"<input\b[^>]*\btype\s*=\s*['\"]?password\b", body, re.I):
+                    return "detail_unavailable"
+                if own_state_text(body):
+                    return "confirmed"
+                if not has_take_markup(body):
+                    return "not_available"
+        except Exception:
+            pass  # Fall back to the visible-page verifier below.
+
         # Keep the original page on the verified detail so a duplicate claim
         # can be released immediately without a second navigation or another
         # reservation attempt.

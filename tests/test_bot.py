@@ -279,7 +279,10 @@ class BrowserAdapterTests(unittest.TestCase):
     def run_direct(self, owned, grant=True):
         page = Mock()
         page.url = URL
-        page.context.request.get.return_value.status = 302
+        action = Mock(status=302, headers={"location": URL}, url=DEST)
+        verify = Mock(status=200, headers={}, url=URL)
+        verify.text.return_value = "You have reserved this request"
+        page.context.request.get.side_effect = [action, verify]
         page.goto.return_value.status = 200
         page.locator.return_value.count.return_value = 0
         permit, begin = Mock(), Mock(return_value=grant)
@@ -292,9 +295,11 @@ class BrowserAdapterTests(unittest.TestCase):
     def test_direct_confirmed_uses_one_context_get(self):
         result, page, permit, begin = self.run_direct(True)
         self.assertEqual(result, "confirmed")
-        page.context.request.get.assert_called_once_with(
+        page.context.request.get.assert_any_call(
             DEST, timeout=12000, max_redirects=0, headers={"Referer": URL})
-        page.goto.assert_called_once_with(URL, wait_until="domcontentloaded", timeout=12000)
+        page.context.request.get.assert_any_call(
+            URL, timeout=12000, max_redirects=5, headers={"Referer": URL})
+        page.goto.assert_not_called()
         begin.assert_called_once()
         self.assertEqual(permit.call_args_list[-1].args, (None,))
 

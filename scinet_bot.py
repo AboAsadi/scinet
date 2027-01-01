@@ -20,7 +20,7 @@ from scinet_recovery import event_kind, Recovery
 from scinet_link_resolution import build_index, resolve, doi_value, ACTION
 
 
-EVENT_POLL_MS = 50
+EVENT_POLL_MS = 10
 
 
 def event_doi(frame):
@@ -293,20 +293,27 @@ class Monitor:
             self.attempted = True  # Never try a different article after a mutation is possible.
             return self.state.begin(doi)
         try:
-            target, status = resolve(current_index(monitor_page), doi)
             if getattr(self.args, "direct_reserve", False):
                 action_url = urljoin(landing, "/take/" + quote(doi, safe="/"))
                 print("DIRECT endpoint:", action_url, flush=True)
+                direct_meta = {}
                 result = reserve_direct(page, action_url,
-                                        target if status == "unique" else landing,
-                                        live.same_origin, self.permit, begin)
+                                        None,
+                                        live.same_origin, self.permit, begin,
+                                        referer=landing, metadata=direct_meta)
+                target = direct_meta.get("verify_url")
+                status = "unique" if target and target != landing else "missing"
                 if result == "confirmed" and duplicate:
-                    if status != "unique":
-                        target, status = resolve(current_index(page), doi)
                     if status == "unique" and page.url != target:
                         response = page.goto(target, wait_until="domcontentloaded")
                         if not response or response.status != 200 or page.url != target:
                             status = "unavailable"
+                    if status != "unique":
+                        target, status = resolve(current_index(monitor_page), doi)
+                        if status == "unique":
+                            response = page.goto(target, wait_until="domcontentloaded")
+                            if not response or response.status != 200 or page.url != target:
+                                status = "unavailable"
                     if not target or target == landing:
                         result = "duplicate_release_unavailable"
                         self.state.finish(doi, result)
@@ -348,6 +355,7 @@ class Monitor:
                 if result in ("already_owned", "busy"):
                     self.attempted = True
                 return
+            target, status = resolve(current_index(monitor_page), doi)
             if status == "missing":
                 response = page.goto(landing, wait_until="domcontentloaded")
                 if not response or response.status != 200 or page.locator("input[type=password]").count():
