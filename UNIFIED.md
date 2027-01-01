@@ -53,7 +53,7 @@ To select an exact known DOI from the visible list, use --reserve-once --doi DOI
 
 Start `Sci-Net six-hour request reserver` from the Actions page and leave `duration` at `21000` for 350 minutes. It does not scan the old baseline as if it were new. It waits for a WebSocket candidate, constructs `/take/<DOI>` immediately, and sends the authenticated GET before opening the detail page. The response `Location` is recorded and a lightweight HTML check confirms the account state; the browser detail page is opened only when a duplicate must be released or the lightweight check is inconclusive. A confirmed duplicate is released and the next queued candidate is attempted. A non-duplicate remains reserved for manual PDF upload; the runner keeps the connection alive but does not take a second request while the account slot is occupied.
 
-The event loop polls every 10 milliseconds. This reduces local scheduling delay while keeping one in-flight reservation per account. A `302` response is not treated as success by itself; the account state must confirm the reservation.
+The event loop polls every 5 milliseconds and parses each WebSocket frame once for DOI, event type and deduplication. This reduces local scheduling delay while keeping one in-flight reservation per account. Logs separate event-to-trial, direct-action, verification and total timings. A `302` response is not treated as success by itself; the account state must confirm the reservation.
 
 The readiness check verifies a PDF signature, SHA-256 and locally reviewed evidence. It does not independently establish a file's contents, completeness or license.
 
