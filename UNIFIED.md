@@ -3,7 +3,7 @@
 The latest workflow logic now lives in ordinary Python modules, independent of GitHub Actions:
 
 - `scinet_bot.py`: CLI, WebSocket events, initial baseline, durable DOI deduplication, bounded reconnect with backoff, one-shot orchestration and duplicate cleanup.
-- `scinet_browser_reservation.py`: the browser reservation adapter (the previously demonstrated hand-icon click), exact-link verification and account-specific confirmation.
+- `scinet_browser_reservation.py`: the browser reservation adapter (the previously demonstrated hand-icon click), direct `/take/<DOI>` reservation, redirect logging, lightweight HTTP verification and account-specific confirmation.
 - `scinet_link_resolution.py`: exact DOI-to-visible-detail-link resolution.
 - `scinet_recovery.py`: explicit creation-event classification plus recovery policy.
 - `scinet_live_monitor.py`: existing authenticated session and diagnostic monitor.
@@ -51,10 +51,12 @@ To select an exact known DOI from the visible list, use --reserve-once --doi DOI
 
 ## Continuous six-hour runner
 
-Start `Sci-Net six-hour request reserver` from the Actions page and leave `duration` at `21000` for 350 minutes. It does not scan the old baseline as if it were new. It waits for an explicit `new_candidate` WebSocket event, attempts the reservation immediately, then compares the DOI with `reservation-list.json`. A confirmed duplicate is released and the next queued candidate is attempted. A non-duplicate remains reserved for manual PDF upload; the runner keeps the connection alive but does not take a second request while the account slot is occupied.
+Start `Sci-Net six-hour request reserver` from the Actions page and leave `duration` at `21000` for 350 minutes. It does not scan the old baseline as if it were new. It waits for a WebSocket candidate, constructs `/take/<DOI>` immediately, and sends the authenticated GET before opening the detail page. The response `Location` is recorded and a lightweight HTML check confirms the account state; the browser detail page is opened only when a duplicate must be released or the lightweight check is inconclusive. A confirmed duplicate is released and the next queued candidate is attempted. A non-duplicate remains reserved for manual PDF upload; the runner keeps the connection alive but does not take a second request while the account slot is occupied.
+
+The event loop polls every 10 milliseconds. This reduces local scheduling delay while keeping one in-flight reservation per account. A `302` response is not treated as success by itself; the account state must confirm the reservation.
 
 The readiness check verifies a PDF signature, SHA-256 and locally reviewed evidence. It does not independently establish a file's contents, completeness or license.
 
 ## CI
 
-GitHub Actions runs offline regression tests on push, without account credentials or live reservation. The manual monitoring workflow can run a short read-only observation. Historic experimental workflows remain for reference. The integrated program has not yet been deployed to the VPS; the latest refactor uses mocked browser objects in regression tests, and live reservation in the refactored adapter still needs an end-to-end verification with a prepared article.
+GitHub Actions runs offline regression tests on push, without account credentials or live reservation. A live smoke run also exercised the direct endpoint with the authenticated account: the endpoint returned `302`, its redirect target was observed, and the independent state check correctly reported `not_available` for a request already unavailable. Historic experimental workflows remain for reference. The integrated program has not yet been deployed to the VPS.
