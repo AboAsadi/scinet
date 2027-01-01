@@ -222,8 +222,8 @@ class StateTests(unittest.TestCase):
             ctx, page = Mock(), Mock()
             page.url = URL
             ctx.new_page.return_value = page
-            def reserve_stub(*call_args):
-                self.assertTrue(call_args[-1]())
+            def reserve_stub(*call_args, **call_kwargs):
+                self.assertTrue(call_args[5]())
                 return "confirmed"
             with patch("scinet_bot.current_index", return_value={DOI: {URL}}), \
                  patch("scinet_bot.resolve", return_value=(URL, "unique")), \
@@ -286,13 +286,14 @@ class BrowserAdapterTests(unittest.TestCase):
         with patch("scinet_browser_reservation.controls", return_value=[row()]), \
              patch("scinet_browser_reservation.own_state", return_value=False), \
              patch("scinet_browser_reservation.state_snapshot", return_value=(owned, [])):
-            result = reserve_direct(page, DEST, URL, origin, permit, begin)
+            result = reserve_direct(page, DEST, URL, origin, permit, begin, referer=URL)
         return result, page, permit, begin
 
     def test_direct_confirmed_uses_one_context_get(self):
         result, page, permit, begin = self.run_direct(True)
         self.assertEqual(result, "confirmed")
-        page.context.request.get.assert_called_once_with(DEST, timeout=12000, max_redirects=0)
+        page.context.request.get.assert_called_once_with(
+            DEST, timeout=12000, max_redirects=0, headers={"Referer": URL})
         page.goto.assert_called_once_with(URL, wait_until="domcontentloaded", timeout=12000)
         begin.assert_called_once()
         self.assertEqual(permit.call_args_list[-1].args, (None,))
