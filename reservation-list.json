@@ -1,5 +1,4 @@
 {
-  "version": 1,
   "reservations": [
     {
       "detail_url": "https://sci-net.xyz/10.1055/s-0040-1710113",
@@ -13,6 +12,13 @@
       "observed": 1798823841.562429,
       "reason": "User cancelled the reservation before upload",
       "status": "cancelled_by_user"
+    },
+    {
+      "detail_url": "https://sci-net.xyz/10.1201/9781003759782-54",
+      "doi": "10.1201/9781003759782-54",
+      "observed": 1798827180.581097,
+      "status": "confirmed_needs_upload"
     }
-  ]
+  ],
+  "version": 1
 }
