@@ -8,6 +8,7 @@ The latest workflow logic now lives in ordinary Python modules, independent of G
 - `scinet_recovery.py`: explicit creation-event classification plus recovery policy.
 - `scinet_live_monitor.py`: existing authenticated session and diagnostic monitor.
 - `scinet_reservation.py`: existing independent local simulation.
+- `.github/workflows/six-hour-monitor.yml`: a manual six-hour live runner that listens for explicit new-request events and continuously applies reserve, duplicate-check, release and next-candidate logic.
 
 The historical `requests.md` and `reservation-results.md` are preserved. The new program seeds its history from the former, stores observations and reservation outcomes in local `state/scinet.sqlite`, and writes successful claims to `reservation-list.json`. A DOI already in that list is still reserved first; after the site confirms the claim, the bot uses the visible return/cancel control to release it and records `duplicate_released`. A confirmed release frees the one-account slot so the monitor can continue with the next candidate.
 
@@ -47,6 +48,10 @@ A real reservation is explicitly opt-in. The PDF manifest is optional. When it i
 To select an exact known DOI from the visible list, use --reserve-once --doi DOI. To test one current request without waiting for a new event, use --reserve-once --first-existing. Without either selector, live mode waits for an explicit creation event. A duplicate is reserved first, then released only after the site confirms the reservation; a confirmed release lets the monitor continue with the next candidate. An uncertain release keeps the local slot blocked. After independently confirming the account has no active reservation, `--reconcile-released` clears the local slot; it does not change anything on Sci-Net. Do not run multiple instances against the same account.
 
 `reservation-list.json` is the durable duplicate list. Each entry contains the DOI, status, timestamp and (when known) the detail URL. The GitHub Actions workflow commits only this DOI/status list after a run; it never writes credentials or PDF files.
+
+## Continuous six-hour runner
+
+Start `Sci-Net six-hour request reserver` from the Actions page and leave `duration` at `21000` for 350 minutes. It does not scan the old baseline as if it were new. It waits for an explicit `new_candidate` WebSocket event, attempts the reservation immediately, then compares the DOI with `reservation-list.json`. A confirmed duplicate is released and the next queued candidate is attempted. A non-duplicate remains reserved for manual PDF upload; the runner keeps the connection alive but does not take a second request while the account slot is occupied.
 
 The readiness check verifies a PDF signature, SHA-256 and locally reviewed evidence. It does not independently establish a file's contents, completeness or license.
 

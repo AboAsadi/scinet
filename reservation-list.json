@@ -11,8 +11,8 @@
       "detail_url": "https://sci-net.xyz/10.1055/s-0045-1807989",
       "doi": "10.1055/s-0045-1807989",
       "observed": 1798823841.562429,
-      "status": "cancelled_by_user",
-      "reason": "User cancelled the reservation before upload"
+      "reason": "User cancelled the reservation before upload",
+      "status": "cancelled_by_user"
     }
   ]
 }

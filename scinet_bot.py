@@ -35,6 +35,28 @@ def event_doi(frame):
     return doi_value(event.doi) if event else None
 
 
+def event_key(frame):
+    """Return a stable key for one WebSocket event, independent of DOI history."""
+    if not isinstance(frame, (str, bytes)) or len(frame) > MAX_FRAME:
+        return None
+    try:
+        value = json.loads(frame)
+    except (ValueError, TypeError, UnicodeError, RecursionError):
+        return None
+    if not isinstance(value, dict):
+        return None
+    request = value.get("request")
+    if isinstance(request, dict) and isinstance(request.get("request"), dict):
+        request = request["request"]
+    if isinstance(request, dict):
+        for key in ("id", "request_id", "uuid", "pk"):
+            identifier = request.get(key)
+            if isinstance(identifier, (str, int)) and str(identifier):
+                return f"id:{identifier}"
+    canonical = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return "frame:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 class State:
     """Durably deduplicated observations and one account-wide reservation slot."""
     def __init__(self, path, clock=time.time):
@@ -203,6 +225,7 @@ class Monitor:
         self.initialized = False
         self.buffer = []
         self.queue = []
+        self.candidate_keys = set()
         self.attempted = False
         self.outcome = None
         self.allowed_action = None
@@ -222,11 +245,18 @@ class Monitor:
         kind = event_kind(frame)
         label = "New candidate" if kind == "new_candidate" else (
             "Unverified first seen" if kind == "unknown" else "Existing event")
-        if self.state.add(doi, label):
+        first_seen = self.state.add(doi, label)
+        if first_seen or kind == "new_candidate":
             print("OBSERVED DOI:", doi, label, flush=True)
-            if (self.args.reserve_once and not self.args.doi and not self.attempted
-                and kind == "new_candidate" and len(self.queue) < 100):
-                self.queue.append((doi, time.monotonic()))
+        if kind != "new_candidate" or not self.args.reserve_once or self.args.doi:
+            return
+        key = event_key(frame)
+        if not key or key in self.candidate_keys:
+            return
+        self.candidate_keys.add(key)
+        can_queue = getattr(self.args, "continuous_reserve", False) or not self.attempted
+        if can_queue and len(self.queue) < 100 and not any(item[0] == doi for item in self.queue):
+            self.queue.append((doi, time.monotonic()))
 
     def permit(self, url):
         self.allowed_action = url
@@ -395,7 +425,9 @@ class Monitor:
                                 doi, ts = self.queue.pop(0)
                                 self.trial(ctx, url, page, doi, ts)
                             if self.attempted:
-                                return 0 if self.outcome in success else 3
+                                if not (getattr(self.args, "continuous_reserve", False)
+                                        and self.outcome in success):
+                                    return 0 if self.outcome in success else 3
                             if not active and time.monotonic()-connected > 30:
                                 break
                             if active and time.monotonic()-connected > 60:
@@ -431,6 +463,8 @@ def main(argv=None):
     parser.add_argument("--doi", type=parse_doi_arg, help="test an exact existing DOI instead of waiting")
     parser.add_argument("--first-existing", action="store_true",
                         help="try the first available existing request once")
+    parser.add_argument("--continuous-reserve", action="store_true",
+                        help="stay connected and reserve each new candidate event")
     parser.add_argument("--reconcile-released", action="store_true", help="clear local slot only after checking account has no active reservation")
     args = parser.parse_args(argv)
     if args.duration < 1:
@@ -439,6 +473,10 @@ def main(argv=None):
         parser.error("--doi requires --reserve-once")
     if args.first_existing and not args.reserve_once:
         parser.error("--first-existing requires --reserve-once")
+    if args.continuous_reserve and not args.reserve_once:
+        parser.error("--continuous-reserve requires --reserve-once")
+    if args.continuous_reserve and (args.doi is not None or args.first_existing):
+        parser.error("--continuous-reserve cannot be combined with --doi or --first-existing")
     if args.doi is not None and args.first_existing:
         parser.error("--doi and --first-existing are mutually exclusive")
     args.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)

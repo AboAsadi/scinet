@@ -117,6 +117,15 @@ class StateTests(unittest.TestCase):
                 0,
             )
 
+    def test_cli_allows_continuous_reservation_without_manifest(self):
+        with TemporaryDirectory() as temp, patch("scinet_live_monitor.main", return_value=0):
+            self.assertEqual(
+                main(["--reserve-once", "--continuous-reserve", "--duration", "1",
+                      "--state-dir", str(Path(temp) / "state"),
+                      "--reservation-list", str(Path(temp) / "reservation-list.json")]),
+                0,
+            )
+
     def test_cli_rejects_conflicting_selection_modes(self):
         with self.assertRaises(SystemExit) as ex:
             main(["--reserve-once", "--first-existing", "--doi", DOI])
@@ -131,10 +140,23 @@ class StateTests(unittest.TestCase):
             self.assertEqual([x[0] for x in m.queue], [DOI])
             s.close()
 
+    def test_continuous_mode_queues_new_event_even_if_doi_was_observed(self):
+        with TemporaryDirectory() as temp:
+            s = State(Path(temp) / "state.sqlite")
+            args = SimpleNamespace(reserve_once=True, doi=None, continuous_reserve=True)
+            m = Monitor(args, s, {})
+            m.initialized = True
+            s.add(DOI, "Historical")
+            frame = json.dumps({"event": "request_created", "request": {"doi": DOI}})
+            m.receive(frame)
+            self.assertEqual([x[0] for x in m.queue], [DOI])
+            s.close()
+
     def test_confirmed_without_manifest_is_marked_needs_upload(self):
         with TemporaryDirectory() as temp:
             s = State(Path(temp) / "state.sqlite")
-            args = SimpleNamespace(reserve_once=True, doi=DOI, manifest=None)
+            args = SimpleNamespace(reserve_once=True, doi=DOI, manifest=None,
+                                   continuous_reserve=True)
             m = Monitor(args, s, {})
             ctx, page = Mock(), Mock()
             page.url = URL
@@ -158,7 +180,8 @@ class StateTests(unittest.TestCase):
             s = State(base / "state.sqlite")
             ledger = ReservationLedger(base / "reservation-list.json")
             ledger.record(DOI, "confirmed")
-            args = SimpleNamespace(reserve_once=True, doi=DOI, manifest=None)
+            args = SimpleNamespace(reserve_once=True, doi=DOI, manifest=None,
+                                   continuous_reserve=True)
             m = Monitor(args, s, {}, ledger)
             ctx, page = Mock(), Mock()
             page.url = URL
@@ -174,6 +197,7 @@ class StateTests(unittest.TestCase):
                  patch("scinet_browser_reservation.release_request", return_value="released"):
                 m.trial(ctx, URL, page, DOI, 0)
             self.assertEqual(m.outcome, "duplicate_released")
+            self.assertFalse(m.attempted)
             self.assertIsNone(s.db.execute("SELECT * FROM active_claim").fetchone())
             self.assertEqual(ledger.entries[-1]["status"], "duplicate_released")
             s.close()
