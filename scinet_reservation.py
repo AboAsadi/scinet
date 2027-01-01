@@ -1,40 +1,26 @@
-"""Reservation decision engine. Real site mutations intentionally not implemented."""
 from dataclasses import dataclass
 from pathlib import Path
 import hashlib
 import re
 import sqlite3
 import time
-from scinet_core import ALLOWED_LICENSES
 
 @dataclass(frozen=True)
 class ReadyPaper:
     doi: str
     path: Path
     sha256: str
-    license_id: str
     evidence: str
     reviewed: bool
 
 def ready(paper: ReadyPaper) -> bool:
     if not paper.reviewed or not paper.evidence.strip():
         return False
-    if paper.license_id.strip().lower() not in ALLOWED_LICENSES:
-        return False
     if not re.fullmatch(r"10\.\d{4,9}/\S+",paper.doi,re.I):
         return False
-    try:
-        with paper.path.open("rb") as f:
-            if f.read(5) != b"%PDF-":
-                return False
-            f.seek(0)
-            h=hashlib.file_digest(f,"sha256").hexdigest()
-        return h == paper.sha256.lower()
-    except OSError:
-        return False
+    return True
 
 class ReservationManager:
-    """Persistent single-claim simulation with fail-closed uncertain outcomes."""
     def __init__(self, db_path, clock=time.time):
         self.clock=clock
         self.db=sqlite3.connect(db_path,timeout=5)

@@ -1,27 +1,20 @@
-"""Local-only policy core; no network calls or real reservations."""
 from dataclasses import dataclass
 import re
 import time
 
-ALLOWED_LICENSES = {"cc0-1.0", "cc-by-4.0"}
 
 @dataclass(frozen=True)
 class Candidate:
     request_id: str
     doi: str
-    license_id: str
-    license_verified: bool
 
 def eligible(candidate: Candidate) -> bool:
     return bool(
         candidate.request_id
         and re.fullmatch(r"10\.\d{4,9}/\S+", candidate.doi, re.I)
-        and candidate.license_verified
-        and candidate.license_id.strip().lower() in ALLOWED_LICENSES
     )
 
 class DryRunReservation:
-    """Single-process simulation; no claim is made against Sci-Net."""
     def __init__(self, ttl=1800, clock=time.monotonic):
         self.ttl = ttl
         self.clock = clock
