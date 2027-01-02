@@ -24,6 +24,12 @@
       "doi": "10.4324/9781003603719",
       "observed": 1798828123.6703596,
       "status": "confirmed_needs_upload"
+    },
+    {
+      "detail_url": "https://sci-net.xyz/10.1252/jcej.36.716",
+      "doi": "10.1252/jcej.36.716",
+      "observed": 1798840586.6397989,
+      "status": "confirmed_needs_upload"
     }
   ],
   "version": 1
